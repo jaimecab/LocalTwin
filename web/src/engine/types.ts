@@ -1,0 +1,91 @@
+export type DataRow = Record<string, string | number | boolean | null>;
+export type TablesMap = Record<string, DataRow[]>;
+
+export type DetectedType =
+  | 'email'
+  | 'phone'
+  | 'iban'
+  | 'credit_card'
+  | 'ssn_dni'
+  | 'ipv4'
+  | 'full_name'
+  | 'address'
+  | 'uuid_id'
+  | 'date'
+  | 'numeric'
+  | 'boolean'
+  | 'categorical';
+
+export type SynthStrategy =
+  | 'synthetic_pii'
+  | 'gaussian_copula'
+  | 'empirical_category'
+  | 'empirical_date'
+  | 'synthetic_id'
+  | 'keep_fk'
+  | 'hash'
+  | 'drop';
+
+export interface ColumnProfile {
+  name: string;
+  detected_type: DetectedType;
+  is_pii: boolean;
+  confidence: number;
+  null_rate: number;
+  distinct_count: number;
+  is_unique: boolean;
+  is_int: boolean;
+  strategy: SynthStrategy;
+  fk_target?: string;
+}
+
+export interface ForeignKey {
+  column: string;
+  parent_table: string;
+  parent_column: string;
+}
+
+export interface TableSchema {
+  row_count: number;
+  primary_key: string | null;
+  columns: ColumnProfile[];
+  foreign_keys: ForeignKey[];
+}
+
+export interface Relationship {
+  child_table: string;
+  child_column: string;
+  parent_table: string;
+  parent_column: string;
+}
+
+export interface SchemaInfo {
+  tables: Record<string, TableSchema>;
+  relationships: Relationship[];
+}
+
+export interface TableAuditReport {
+  real_rows: number;
+  synth_rows: number;
+  exact_row_leaks: number;
+  pii_token_leaks: number;
+  column_fidelity: Record<string, number>;
+  numeric_columns: string[];
+  real_correlations: Record<string, number>;
+  synth_correlations: Record<string, number>;
+}
+
+export interface AuditReport {
+  summary: {
+    exact_row_leakage_pct: number;
+    pii_token_leakage_pct: number;
+    statistical_fidelity_pct: number;
+    correlation_preservation_pct: number;
+    fk_integrity_pct: number;
+    median_dcr: number;
+    total_synth_rows: number;
+    pass_privacy: boolean;
+    pass_integrity: boolean;
+  };
+  tables: Record<string, TableAuditReport>;
+}

@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+
+# Node / Web
+node_modules/
+web/node_modules/
+web/tsconfig.tsbuildinfo
+.vite/
+
+# Temp / OS
+_tmp_*
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
