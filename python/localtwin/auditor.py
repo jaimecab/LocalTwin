@@ -1,9 +1,9 @@
 """Independent heuristic privacy & statistical fidelity audit engine (zero external deps).
 
-NOTE: This is NOT formal (epsilon, delta)-differential privacy. It performs heuristic
-detection of exact-row overlap, full-cell and embedded PII token reuse, verbatim
-high-cardinality/free-text reuse, KS/TVD statistical fidelity, Pearson correlation
-preservation, median DCR, and multi-table FK integrity.
+NOTE: This is NOT formal (epsilon, delta)-differential privacy. It performs independent,
+content-driven detection of exact-row overlap, full-cell and embedded PII token reuse,
+low- or high-cardinality suspected person-name reuse, unreviewed verbatim string copying,
+KS/TVD statistical fidelity, Pearson correlation preservation, median DCR, and FK integrity.
 """
 
 from __future__ import annotations
@@ -11,10 +11,28 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
+import unicodedata
 from typing import Any
 
+_ZW_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060\ufeff]")
+_WS_RE = re.compile(r"\s+")
+
+
+def _norm_cmp(val: Any) -> str:
+    """Normalize Unicode (NFKC), strip zero-width chars, collapse whitespace & lowercase for leakage comparison."""
+    s = unicodedata.normalize("NFKC", str(val or ""))
+    s = _ZW_RE.sub("", s)
+    return _WS_RE.sub(" ", s).strip().lower()
+
 from .copula import _pearson
-from .pii import detect_schema_and_relationships, extract_embedded_pii_tokens
+from .pii import (
+    detect_schema_and_relationships,
+    extract_embedded_pii_tokens,
+    is_safe_categorical_header,
+    is_safe_short_code,
+    looks_like_person_name_or_entity,
+)
 
 
 def _ks_statistic(a: list[float], b: list[float]) -> float:
@@ -57,6 +75,24 @@ def _tvd(a: list[str], b: list[str]) -> float:
     return 0.5 * sum(abs(ca.get(k, 0) / na - cb.get(k, 0) / nb) for k in keys)
 
 
+def _sorted_freq_tvd(a: list[str], b: list[str]) -> float:
+    """TVD over sorted normalized frequency vectors (evaluates 1:1 pseudonymized distributions)."""
+    if not a or not b:
+        return 0.0
+    ca: dict[str, int] = {}
+    cb: dict[str, int] = {}
+    for x in a:
+        ca[x] = ca.get(x, 0) + 1
+    for x in b:
+        cb[x] = cb.get(x, 0) + 1
+    fa = sorted((v / len(a) for v in ca.values()), reverse=True)
+    fb = sorted((v / len(b) for v in cb.values()), reverse=True)
+    m = max(len(fa), len(fb))
+    fa.extend([0.0] * (m - len(fa)))
+    fb.extend([0.0] * (m - len(fb)))
+    return 0.5 * sum(abs(x - y) for x, y in zip(fa, fb))
+
+
 def _row_signature(row: dict[str, Any], cols: list[str]) -> str:
     payload = json.dumps([str(row.get(c, "")) for c in cols], ensure_ascii=False)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
@@ -84,9 +120,14 @@ def audit_tables(
     real_tables: dict[str, list[dict[str, Any]]],
     synth_tables: dict[str, list[dict[str, Any]]],
     schema_info: dict[str, Any] | None = None,
+    *,
+    allow_verbatim_columns: set[str] | None = None,
 ) -> dict[str, Any]:
-    """Independently audit real vs synthetic tables for row/PII/free-text reuse and fidelity."""
-    info = schema_info or detect_schema_and_relationships(real_tables)
+    """Independently audit real vs synthetic tables — never trusts synthesizer labels blindly."""
+    allow_set = {c.lower().strip() for c in (allow_verbatim_columns or set())}
+    if schema_info and schema_info.get("allow_verbatim_columns"):
+        allow_set.update(str(c).lower().strip() for c in schema_info["allow_verbatim_columns"])
+    info = schema_info or detect_schema_and_relationships(real_tables, allow_verbatim_columns=allow_set)
     t_schemas = info["tables"]
 
     # Build global set of ALL embedded PII tokens present anywhere in real_tables
@@ -104,7 +145,12 @@ def audit_tables(
     pii_token_leaks = 0
     total_sensitive_text_cells = 0
     verbatim_text_reuses = 0
+    total_suspected_entity_cells = 0
+    suspected_entity_reuses = 0
     quasi_id_cols: list[str] = []
+    unreviewed_verbatim_cols: list[str] = []
+    ambiguous_protected_cols: list[str] = []
+    warnings: list[str] = []
     fidelity_scores: list[float] = []
     corr_errors: list[float] = []
     dcr_medians: list[float] = []
@@ -127,54 +173,73 @@ def audit_tables(
         row_leaks = sum(1 for r in synth_rows if _row_signature(r, cols) in real_sigs)
         exact_row_leaks += row_leaks
 
-        # 2) Full-cell PII token leakage + independent cross-column embedded-PII scan
+        # 2) Independent per-column PII, suspected person-name & unreviewed verbatim audit
         t_pii_leaks = 0
         t_verbatim_reuses = 0
+        t_entity_reuses = 0
         for cp in t_cols:
             if cp.get("strategy") == "drop":
                 continue
             cn = cp["name"]
-            if cp.get("is_pii"):
-                real_toks = {
-                    str(r.get(cn)).strip().lower()
-                    for r in real_rows
-                    if r.get(cn) is not None and str(r.get(cn)).strip() != ""
-                }
-                synth_toks = [
-                    str(r.get(cn)).strip().lower()
-                    for r in synth_rows
-                    if r.get(cn) is not None and str(r.get(cn)).strip() != ""
-                ]
-                total_pii_checks += len(synth_toks)
-                leaks = sum(1 for tok in synth_toks if tok in real_toks)
+            full_key = f"{tname}.{cn}".lower()
+            is_allowlisted = (cn.lower().strip() in allow_set) or (full_key in allow_set)
+
+            r_vals = [str(r.get(cn)).strip() for r in real_rows if r.get(cn) is not None and str(r.get(cn)).strip() != ""]
+            s_vals = [_norm_cmp(r.get(cn)) for r in synth_rows if r.get(cn) is not None and _norm_cmp(r.get(cn)) != ""]
+            r_set = {_norm_cmp(v) for v in r_vals}
+            r_unique = sorted(set(r_vals))
+
+            # Independent content check (runs unconditionally regardless of header or cardinality >= 1!)
+            is_string_col = (
+                cp.get("detected_type") not in {"numeric", "boolean", "date", "uuid_id"}
+                and cp.get("strategy") not in {"keep_fk", "synthetic_id"}
+            )
+            indep_person = False
+            if is_string_col and r_unique and not is_allowlisted:
+                indep_person, _ = looks_like_person_name_or_entity(r_unique)
+
+            is_pii_col = bool(cp.get("is_pii")) or indep_person
+            if is_pii_col and s_vals:
+                total_pii_checks += len(s_vals)
+                leaks = sum(1 for tok in s_vals if tok in r_set)
                 t_pii_leaks += leaks
                 pii_token_leaks += leaks
+                if indep_person:
+                    total_suspected_entity_cells += len(s_vals)
+                    t_entity_reuses += leaks
+                    suspected_entity_reuses += leaks
 
-            # Independent check for verbatim reuse on ANY high-cardinality/free-text/sensitive string column
-            if cp.get("detected_type") in {"numeric", "boolean", "date", "uuid_id"} or cp.get("strategy") in {"keep_fk", "synthetic_id"}:
+            if not is_string_col or not r_vals:
                 continue
-            r_vals = [str(r.get(cn)).strip() for r in real_rows if r.get(cn) is not None and str(r.get(cn)).strip() != ""]
-            if not r_vals:
-                continue
-            r_set = {v.lower() for v in r_vals}
+
             r_avg_len = sum(len(v) for v in r_vals) / len(r_vals)
             r_dist_ratio = len(r_set) / len(r_vals)
             is_high_risk_text = (
-                cp.get("is_pii")
+                is_pii_col
                 or cp.get("is_sensitive_text")
                 or r_avg_len >= 28.0
                 or (len(r_set) > 12 and r_dist_ratio >= 0.35)
             )
             if is_high_risk_text:
-                s_vals = [
-                    str(r.get(cn)).strip().lower()
-                    for r in synth_rows
-                    if r.get(cn) is not None and str(r.get(cn)).strip() != ""
-                ]
                 total_sensitive_text_cells += len(s_vals)
                 reuses = sum(1 for sv in s_vals if sv in r_set)
                 t_verbatim_reuses += reuses
                 verbatim_text_reuses += reuses
+
+            # Track protected ambiguous cols vs unreviewed verbatim leakage!
+            is_safe_col = is_allowlisted or is_safe_categorical_header(cn) or is_safe_short_code(r_unique)
+            if cp.get("needs_review") and cp.get("strategy") == "pseudonym_category":
+                ambiguous_protected_cols.append(f"{tname}.{cn}")
+                if cp.get("review_reason"):
+                    warnings.append(f"{tname}.{cn}: {cp['review_reason']}")
+            if not is_safe_col and s_vals:
+                overlap_count = sum(1 for sv in s_vals if sv in r_set)
+                if overlap_count > 0:
+                    unreviewed_verbatim_cols.append(f"{tname}.{cn}")
+                    warnings.append(
+                        f"CRITICAL: {tname}.{cn} reused {overlap_count}/{len(s_vals)} original string value(s) "
+                        "without safe-enum classification or explicit allow_verbatim_columns approval."
+                    )
 
         # Independent scan of ALL synthetic cells for leaked embedded PII tokens from ANY real column
         for r in synth_rows:
@@ -190,11 +255,11 @@ def audit_tables(
                             t_pii_leaks += 1
                             pii_token_leaks += 1
 
-        # 3) Statistical fidelity (KS for numeric, TVD for true low-cardinality categorical/boolean)
+        # 3) Statistical fidelity (KS for numeric, TVD for safe enums, sorted-freq TVD for pseudonym_category)
         col_fidelity: dict[str, float] = {}
         num_cols = []
         for cp in t_cols:
-            if cp.get("strategy") in {"keep_fk", "synthetic_id", "drop", "hash", "redact_free_text", "synthetic_token"}:
+            if cp.get("strategy") in {"keep_fk", "synthetic_id", "drop", "hash", "redact_free_text", "synthetic_token", "synthetic_pii"}:
                 continue
             cn = cp["name"]
             if cp["detected_type"] == "numeric":
@@ -206,6 +271,13 @@ def audit_tables(
                     col_fidelity[cn] = score
                     fidelity_scores.append(score)
                     num_cols.append(cn)
+            elif cp.get("strategy") == "pseudonym_category":
+                ra_s = [str(r.get(cn, "")) for r in real_rows]
+                sb_s = [str(r.get(cn, "")) for r in synth_rows]
+                tvd = _sorted_freq_tvd(ra_s, sb_s)
+                score = round((1.0 - tvd) * 100.0, 2)
+                col_fidelity[cn] = score
+                fidelity_scores.append(score)
             elif cp["detected_type"] in {"categorical", "boolean"}:
                 ra_s = [str(r.get(cn, "")) for r in real_rows]
                 sb_s = [str(r.get(cn, "")) for r in synth_rows]
@@ -266,6 +338,7 @@ def audit_tables(
             "exact_row_leaks": row_leaks,
             "pii_token_leaks": t_pii_leaks,
             "verbatim_text_reuses": t_verbatim_reuses,
+            "suspected_entity_reuses": t_entity_reuses,
             "column_fidelity": col_fidelity,
             "real_correlations": real_corr,
             "synth_correlations": synth_corr,
@@ -286,23 +359,41 @@ def audit_tables(
     exact_leak_pct = round(100.0 * exact_row_leaks / max(total_synth_rows, 1), 3)
     pii_leak_pct = round(100.0 * pii_token_leaks / max(total_pii_checks, 1), 3) if total_pii_checks else 0.0
     verbatim_reuse_pct = round(100.0 * verbatim_text_reuses / max(total_sensitive_text_cells, 1), 3) if total_sensitive_text_cells else 0.0
+    suspected_entity_reuse_pct = (
+        round(100.0 * suspected_entity_reuses / max(total_suspected_entity_cells, 1), 3)
+        if total_suspected_entity_cells
+        else 0.0
+    )
     stat_fidelity_pct = round(sum(fidelity_scores) / max(len(fidelity_scores), 1), 2) if fidelity_scores else 100.0
     corr_pres_pct = round((1.0 - (sum(corr_errors) / max(len(corr_errors), 1))) * 100.0, 2) if corr_errors else 100.0
     fk_integrity_pct = round(100.0 * fk_valid / max(fk_total, 1), 2) if fk_total else 100.0
     dcr_med = round(sum(dcr_medians) / max(len(dcr_medians), 1), 4) if dcr_medians else 0.0
+
+    unreviewed_unique = sorted(set(unreviewed_verbatim_cols))
+    protected_unique = sorted(set(ambiguous_protected_cols))
 
     return {
         "summary": {
             "exact_row_leakage_pct": exact_leak_pct,
             "pii_token_leakage_pct": pii_leak_pct,
             "verbatim_text_reuse_pct": verbatim_reuse_pct,
+            "suspected_entity_reuse_pct": suspected_entity_reuse_pct,
             "statistical_fidelity_pct": stat_fidelity_pct,
             "correlation_preservation_pct": corr_pres_pct,
             "fk_integrity_pct": fk_integrity_pct,
             "median_dcr": dcr_med,
             "total_synth_rows": total_synth_rows,
             "quasi_identifier_columns": sorted(set(quasi_id_cols)),
-            "pass_privacy": exact_leak_pct == 0.0 and pii_leak_pct == 0.0 and verbatim_reuse_pct == 0.0,
+            "unreviewed_verbatim_columns": unreviewed_unique,
+            "ambiguous_columns_protected": protected_unique,
+            "warnings": warnings,
+            "pass_privacy": (
+                exact_leak_pct == 0.0
+                and pii_leak_pct == 0.0
+                and verbatim_reuse_pct == 0.0
+                and suspected_entity_reuse_pct == 0.0
+                and len(unreviewed_unique) == 0
+            ),
             "pass_integrity": fk_integrity_pct == 100.0,
             "formal_dp": False,
         },

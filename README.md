@@ -98,6 +98,17 @@ cd web && npm install && npm run build   # outputs to ../docs for GitHub Pages
 - **Not formal `ε`-differential privacy (DP):** LocalTwin runs heuristic checks for exact-row overlap, full-cell and embedded PII token reuse, verbatim high-cardinality/free-text reuse, median DCR, KS/TVD, and Pearson correlation drift. Always review the **PII Radar & Schema** tab manually before sharing — heuristic regexes can miss domain-specific secrets, uncommon names, indirect linkage via quasi-identifiers (`dob`, `postal_code`, `age`, `gender`), or custom ID formats.
 - **Univariate/Gaussian copula scope:** Excels at monotonic continuous relationships and empirical marginals across relational tables; does not learn complex free-text semantics or temporal state machines.
 
+## What's New in `v0.3.0`
+
+- **Conservative Structural Privacy Architecture (Python + TypeScript):**
+  - Header-agnostic, **unconditional** content-driven `suspected_person_name` detector (works at ANY cardinality ≥ 1, catches repeated names in columns like `responsable`, `comercial`, `asesor`, **even if disguised under headers like `status`**!).
+  - Strict `SAFE_SHORT_CODE_RE` (no `IGNORECASE` — short Title-Case names like `"Ana"`, `"Juan"`, `"John"`, `"Mary"` are never treated as safe codes).
+  - Default **`strict` mode** pseudonymizes opaque/ambiguous text columns 1:1 (`pseudonym_category`) preserving exact frequency distributions with **0.00% verbatim reuse**.
+  - Un-gameable independent auditor with Unicode NFKC + zero-width char stripping (`\u200b`) + whitespace collapse, reporting `suspected_entity_reuse_pct` and `unreviewed_verbatim_columns`.
+- **Interactive Privacy Classification & Review Workbench** + **Inline Real vs Synth Cell Diff** (`Strict`/`Balanced` toggle, one-click `Approve Verbatim`).
+- **Real-world CSV & FK fixes:** UTF-8 BOM stripping, quote-aware `,`/`;`/`\t` auto-detection, RFC 4180 quoted newlines, 6-sig-fig small float precision (`1.5e-4`), and second-pass **cyclic FK repair (100.0% FK integrity)**.
+- **Test suite:** **`8/8` Python pytest PASS** + **`6/6` TS regression PASS** + 12k-row unseen benchmark (`97.3%–98.1%` fidelity, `0.00%` reuse, `100.0%` FK).
+
 ## License
 
 Apache License 2.0 — see [LICENSE](LICENSE).

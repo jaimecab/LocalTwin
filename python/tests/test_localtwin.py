@@ -213,3 +213,127 @@ def test_multilingual_unknown_columns_and_quasi_ids():
     assert audit["summary"]["pass_privacy"] is True
     assert "eu_records.fecha_nacimiento" in audit["summary"]["quasi_identifier_columns"]
     assert "eu_records.codigo_postal" in audit["summary"]["quasi_identifier_columns"]
+
+
+def test_codex_low_cardinality_repeated_names_and_ambiguous_columns():
+    """Exact Codex reproduction: 100 rows, seed 42, 3 repeated names in responsable/comercial/asesor + opaque cols."""
+    names_pool = ["Ana García", "Carlos Mendoza", "Lucía Fernández"]
+    opaque_pool = ["AlphaZone", "BetaUnit", "GammaCore"]
+    rows = [
+        {
+            "id": i,
+            "responsable": names_pool[i % 3],
+            "comercial": names_pool[(i + 1) % 3],
+            "asesor": names_pool[(i + 2) % 3],
+            "col_a": opaque_pool[i % 3],
+            "x_field": ["Nivel Uno", "Nivel Dos", "Nivel Tres"][i % 3],
+            "tag_1": ["Bluebird", "Redwing", "Starling"][i % 3],
+            "status": ["Active", "Pending", "Closed"][i % 3],
+        }
+        for i in range(100)
+    ]
+    real = {"deals": rows}
+    synth, info = synthesize_tables(real, scale=1.0, seed=42)
+    cols = {c["name"]: c for c in info["tables"]["deals"]["columns"]}
+
+    # Header-agnostic person-name detection MUST catch all 3 repeated-name columns!
+    for cn in ("responsable", "comercial", "asesor"):
+        assert cols[cn]["detected_type"] == "suspected_person_name", f"{cn} misclassified as {cols[cn]['detected_type']}"
+        assert cols[cn]["is_pii"] is True
+        assert cols[cn]["needs_review"] is True
+        assert cols[cn]["strategy"] == "pseudonym_category"
+        real_set = {r[cn].lower() for r in rows}
+        leaks = sum(1 for r in synth["deals"] if str(r[cn]).lower() in real_set)
+        assert leaks == 0, f"{cn} reused {leaks} real names!"
+
+    # Opaque unreviewed string columns MUST be pseudonymized in strict mode!
+    for cn in ("col_a", "x_field", "tag_1"):
+        assert cols[cn]["strategy"] == "pseudonym_category", f"{cn} strategy was {cols[cn]['strategy']}"
+        real_set = {r[cn].lower() for r in rows}
+        leaks = sum(1 for r in synth["deals"] if str(r[cn]).lower() in real_set)
+        assert leaks == 0, f"{cn} reused {leaks} original strings!"
+
+    # Safe enum header `status` remains verbatim empirical_category
+    assert cols["status"]["strategy"] == "empirical_category"
+
+    audit = audit_tables(real, synth, schema_info=info)
+    s = audit["summary"]
+    assert s["pii_token_leakage_pct"] == 0.0
+    assert s["suspected_entity_reuse_pct"] == 0.0
+    assert s["unreviewed_verbatim_columns"] == []
+    assert s["pass_privacy"] is True
+    assert s["statistical_fidelity_pct"] >= 85.0
+    assert len(s["ambiguous_columns_protected"]) >= 6
+
+    # Negative auditor test: manually copied names MUST fail privacy audit!
+    tampered = {
+        "deals": [
+            {
+                **synth["deals"][i],
+                "responsable": rows[i]["responsable"],
+                "comercial": rows[i]["comercial"],
+                "asesor": rows[i]["asesor"],
+            }
+            for i in range(100)
+        ]
+    }
+    bad_audit = audit_tables(real, tampered)
+    bs = bad_audit["summary"]
+    assert bs["suspected_entity_reuse_pct"] >= 75.0
+    assert bad_audit["tables"]["deals"]["suspected_entity_reuses"] == 300
+    assert bs["pii_token_leakage_pct"] > 0.0
+    for leaked_col in ("deals.responsable", "deals.comercial", "deals.asesor"):
+        assert leaked_col in bs["unreviewed_verbatim_columns"]
+    assert bs["pass_privacy"] is False
+
+    # Allowlist test: explicit approval allows verbatim copy cleanly
+    allow = {"custom_tier"}
+    rows_allow = [
+        {"id": i, "custom_tier": ["Gold", "Silver", "Bronze"][i % 3], "status": "Active"}
+        for i in range(30)
+    ]
+    real_a = {"accounts": rows_allow}
+    synth_a, info_a = synthesize_tables(real_a, scale=1.0, seed=7, allow_verbatim_columns=allow)
+    audit_a = audit_tables(real_a, synth_a, schema_info=info_a, allow_verbatim_columns=allow)
+    assert audit_a["summary"]["pass_privacy"] is True
+    assert audit_a["summary"]["unreviewed_verbatim_columns"] == []
+    assert {r["custom_tier"] for r in synth_a["accounts"]} <= {"Gold", "Silver", "Bronze"}
+
+
+def test_european_bom_semicolon_rfc4180_csv(tmp_path):
+    """Verify UTF-8 BOM + semicolon delimiter + quoted commas/newlines load cleanly."""
+    p = tmp_path / "eu_export.csv"
+    content = '\ufeffid;status;amount;notes\n1;Active;125.50;"Line 1, with comma\nLine 2"\n2;Pending;240.00;"OK; fine"\n'
+    p.write_text(content, encoding="utf-8")
+    loaded = load_tables_from_path(p)
+    assert len(loaded["eu_export"]) == 2
+    assert loaded["eu_export"][0]["id"] == "1"
+    assert "Line 2" in loaded["eu_export"][0]["notes"]
+    assert loaded["eu_export"][1]["notes"] == "OK; fine"
+
+
+def test_auditor_blocks_header_rename_short_names_and_zwsp_bypass():
+    """Verify critical-auditor findings: short Title-Case names, renamed 'status' header, ZWSP & cyclic FK."""
+    # 1) Short 3-4 letter human names ("Ana", "Juan", "John", "Mary") must NOT pass as safe short codes!
+    rows_short = [{"id": i, "tag": ["Ana", "Juan", "John", "Mary"][i % 4]} for i in range(40)]
+    s_short, info_short = synthesize_tables({"t": rows_short}, scale=1.0, seed=11)
+    assert {c["name"]: c for c in info_short["tables"]["t"]["columns"]}["tag"]["strategy"] == "pseudonym_category"
+    assert audit_tables({"t": rows_short}, s_short, schema_info=info_short)["summary"]["pass_privacy"] is True
+
+    # 2) Real person names disguised under a SAFE_CATEGORICAL_HINTS header ('status') MUST still be caught!
+    rows_ren = [{"id": i, "status": ["Maria Garcia", "John Smith", "Carlos Perez"][i % 3]} for i in range(45)]
+    s_ren, info_ren = synthesize_tables({"t": rows_ren}, scale=1.0, seed=12)
+    assert {c["name"]: c for c in info_ren["tables"]["t"]["columns"]}["status"]["detected_type"] == "suspected_person_name"
+    assert audit_tables({"t": rows_ren}, s_ren, schema_info=info_ren)["summary"]["pass_privacy"] is True
+
+    # 3) Zero-width space & double-space bypass MUST be caught by independent auditor!
+    tampered_zw = {"t": [{"id": f"SYN-{i}", "status": "Maria\u200b  Garcia"} for i in range(45)]}
+    bad_zw = audit_tables({"t": rows_ren}, tampered_zw)
+    assert bad_zw["summary"]["pass_privacy"] is False
+    assert bad_zw["summary"]["suspected_entity_reuse_pct"] == 100.0
+
+    # 4) Cyclic FKs must maintain 100.0% FK integrity via second-pass remap!
+    cyc = {"a": [{"a_id": "A1", "b_id": "B1", "val": 10}], "b": [{"b_id": "B1", "a_id": "A1", "val": 20}]}
+    s_cyc, i_cyc = synthesize_tables(cyc, scale=1.0, seed=3)
+    a_cyc = audit_tables(cyc, s_cyc, schema_info=i_cyc)
+    assert a_cyc["summary"]["fk_integrity_pct"] == 100.0

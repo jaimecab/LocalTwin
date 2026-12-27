@@ -20,12 +20,30 @@ export function rowsToCsv(rows: DataRow[]): string {
   return lines.join('\n');
 }
 
-export function parseCsvText(text: string): DataRow[] {
+export function parseCsvText(rawText: string): DataRow[] {
+  // Strip UTF-8 BOM if present
+  const text = rawText.charCodeAt(0) === 0xfeff ? rawText.slice(1) : rawText;
   const rows: string[][] = [];
   let cur = '';
   let inQ = false;
   let line: string[] = [];
-  const delim = text.split('\n')[0]?.includes('\t') ? '\t' : ',';
+
+  // Auto-detect delimiter from first non-empty line (`,` vs `;` vs `\t`) outside quotes
+  const firstLine = text.split(/\r?\n/).find((l) => l.trim().length > 0) ?? '';
+  let delim = ',';
+  let bestCount = 0;
+  for (const cand of [',', ';', '\t']) {
+    let q = false;
+    let cnt = 0;
+    for (let k = 0; k < firstLine.length; k++) {
+      if (firstLine[k] === '"') q = !q;
+      else if (!q && firstLine[k] === cand) cnt++;
+    }
+    if (cnt > bestCount) {
+      bestCount = cnt;
+      delim = cand;
+    }
+  }
   for (let i = 0; i < text.length; i++) {
     const ch = text[i];
     if (inQ) {
@@ -163,6 +181,10 @@ export async function downloadAuditCertificate(real: TablesMap, synth: TablesMap
     .map(([tn, tr]) => `<tr><td><code>${escHtml(tn)}</code></td><td>${tr.real_rows} → ${tr.synth_rows}</td><td>${tr.exact_row_leaks}</td><td>${tr.pii_token_leaks}</td><td>${Object.keys(tr.real_correlations).length} pairs</td></tr>`)
     .join('');
 
+  const warnHtml = s.warnings.length
+    ? `<div style="margin-top:14px;padding:12px 16px;border-radius:10px;border:1px solid #f59e0b55;background:#f59e0b14;font-size:12px;color:#fde68a"><strong>Review &amp; Privacy Warnings</strong><ul style="margin:6px 0 0;padding-left:18px">${s.warnings.slice(0, 20).map((w) => `<li>${escHtml(w)}</li>`).join('')}</ul></div>`
+    : '';
+
   const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"/><title>LocalTwin Audit Certificate</title>
 <style>body{font-family:system-ui,sans-serif;background:#020617;color:#e2e8f0;padding:32px;margin:0}
 .card{max-width:900px;margin:0 auto;background:#0f172a;border:1px solid #334155;border-radius:16px;padding:28px}
@@ -183,7 +205,8 @@ code{color:#67e8f9}.fp{font-size:11px;color:#64748b;margin-top:20px;font-family:
 <div class="kpi"><div class="lbl">FK Integrity</div><div class="val" style="color:#fbbf24">${s.fk_integrity_pct.toFixed(1)}%</div></div>
 </div>
 <table><thead><tr><th>Table</th><th>Rows (Real → Synth)</th><th>Exact Leaks</th><th>PII Leaks</th><th>Correlations</th></tr></thead><tbody>${rowsHtml}</tbody></table>
-<p style="font-size:12px;color:#94a3b8;margin-top:16px">Correlation Preservation: <b>${s.correlation_preservation_pct.toFixed(1)}%</b> · Median DCR: <b>${s.median_dcr.toFixed(4)}</b> · Total Synthetic Rows: <b>${s.total_synth_rows}</b></p>
+<p style="font-size:12px;color:#94a3b8;margin-top:16px">Correlation Preservation: <b>${s.correlation_preservation_pct.toFixed(1)}%</b> · Suspected Entity Reuse: <b>${s.suspected_entity_reuse_pct.toFixed(2)}%</b> · Median DCR: <b>${s.median_dcr.toFixed(4)}</b> · Total Synthetic Rows: <b>${s.total_synth_rows}</b></p>
+${warnHtml}
 <div class="fp">Source SHA-256: ${realHash}<br/>Synthetic Twin SHA-256: ${synthHash}</div></div></body></html>`;
   downloadBlob(new Blob([html], { type: 'text/html;charset=utf-8' }), 'localtwin_audit_certificate.html');
 }

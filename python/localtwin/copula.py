@@ -214,12 +214,21 @@ def _synthesize_single_table(
                 z_val = sum(L[i][k] * eps[k] for k in range(i + 1))
                 u = norm_cdf(z_val)
                 val = _sample_quantile(sorted_by_col[cn], u)
-                copula_values[cn].append(int(round(val)) if cp["is_int"] else round(val, 2))
+                if cp["is_int"]:
+                    copula_values[cn].append(int(round(val)))
+                elif abs(val) > 0 and abs(val) < 0.01:
+                    copula_values[cn].append(float(f"{val:.6g}"))
+                else:
+                    copula_values[cn].append(round(val, 2))
 
-    # Build real forbidden sets for PII, free-text & high-cardinality token cols to enforce 0 reuse
+    # Build real forbidden sets for PII, free-text, ambiguous & high-cardinality token cols
     forbidden_by_col: dict[str, set[str]] = {}
     for cp in col_profiles:
-        if cp.get("is_pii") or cp.get("is_sensitive_text") or cp["strategy"] in {"synthetic_pii", "redact_free_text", "synthetic_token"}:
+        if (
+            cp.get("is_pii")
+            or cp.get("is_sensitive_text")
+            or cp["strategy"] in {"synthetic_pii", "redact_free_text", "synthetic_token", "pseudonym_category"}
+        ):
             cn = cp["name"]
             forbidden_by_col[cn] = {
                 str(r.get(cn)).strip().lower()
@@ -227,12 +236,47 @@ def _synthesize_single_table(
                 if r.get(cn) is not None and str(r.get(cn)).strip() != ""
             }
 
+    # Build bijective 1:1 pseudonym mappings for `pseudonym_category` (preserves frequencies, 0% reuse!)
+    pseudo_maps: dict[str, dict[str, str]] = {}
+    for cp in col_profiles:
+        if cp["strategy"] != "pseudonym_category":
+            continue
+        cn = cp["name"]
+        uniques = sorted(
+            {str(r.get(cn)).strip() for r in rows if r.get(cn) is not None and str(r.get(cn)).strip() != ""}
+        )
+        forb = set(forbidden_by_col.get(cn, set()))
+        used_synth: set[str] = set()
+        mapping: dict[str, str] = {}
+        col_tag = "".join(ch for ch in cn.upper() if ch.isalpha())[:6] or "COL"
+        for k_idx, orig in enumerate(uniques, start=1):
+            if cp["detected_type"] in {"suspected_person_name", "full_name"}:
+                cand = ""
+                for attempt in range(80):
+                    cand_try = f"{rng.choice(FIRST_NAMES)} {rng.choice(LAST_NAMES)}"
+                    if attempt >= 40:
+                        cand_try = f"{cand_try} {k_idx}"
+                    if cand_try.lower() not in forb and cand_try.lower() not in used_synth:
+                        cand = cand_try
+                        break
+                if not cand:
+                    cand = f"Synthetic Person {k_idx:03d}"
+            else:
+                cand = f"CAT_{col_tag}_{k_idx:02d}"
+                bump = 0
+                while (cand.lower() in forb or cand.lower() in used_synth) and bump < 99:
+                    bump += 1
+                    cand = f"CAT_{col_tag}_{k_idx:02d}_{bump}"
+            used_synth.add(cand.lower())
+            mapping[orig] = cand
+        pseudo_maps[cn] = mapping
+
     # Precompute categorical pools & date ranges
     cat_pools: dict[str, list[Any]] = {}
     date_ranges: dict[str, tuple[date, int]] = {}
     for cp in col_profiles:
         cn = cp["name"]
-        if cp["strategy"] == "empirical_category":
+        if cp["strategy"] in {"empirical_category", "pseudonym_category"}:
             pool = [r.get(cn) for r in rows if r.get(cn) is not None and str(r.get(cn)).strip() != ""]
             cat_pools[cn] = pool or [""]
         elif cp["strategy"] == "empirical_date":
@@ -301,6 +345,12 @@ def _synthesize_single_table(
                         bump += 1
                         cand = f"TOK-{col_tag}-{idx + 1:05d}-{bump}"
                     out_row[cn] = cand
+            elif strat == "pseudonym_category":
+                if rng.random() < cp["null_rate"]:
+                    out_row[cn] = None
+                else:
+                    orig_val = str(rng.choice(cat_pools[cn])).strip()
+                    out_row[cn] = pseudo_maps[cn].get(orig_val, f"CAT_{idx + 1:05d}")
             elif strat == "synthetic_id":
                 out_row[cn] = f"{prefix}-ID-{idx + 1:05d}"
             elif strat == "hash":
@@ -331,10 +381,16 @@ def synthesize_tables(
     scale: float = 1.0,
     seed: int = 42,
     schema_info: dict[str, Any] | None = None,
+    privacy_mode: str = "strict",
+    allow_verbatim_columns: set[str] | None = None,
 ) -> tuple[dict[str, list[dict[str, Any]]], dict[str, Any]]:
     """Synthesize a relational multi-table dataset with Rank Gaussian Copula & 100% FK integrity."""
     rng = random.Random(seed)
-    info = schema_info or detect_schema_and_relationships(tables)
+    info = schema_info or detect_schema_and_relationships(
+        tables,
+        privacy_mode=privacy_mode,
+        allow_verbatim_columns=allow_verbatim_columns,
+    )
     t_schemas = info["tables"]
 
     # Topological order: parents before children
@@ -370,4 +426,16 @@ def synthesize_tables(
             pk_map,
             parent_pk_lists,
         )
+
+    # Second-pass FK repair for cyclic/mutual FK schemas where a child was generated before its parent
+    for rel in info["relationships"]:
+        ct, cc = rel["child_table"], rel["child_column"]
+        pt, pc = rel["parent_table"], rel["parent_column"]
+        valid_pool = parent_pk_lists.get((pt, pc), [])
+        if not valid_pool or ct not in synth_tables:
+            continue
+        valid_set = set(valid_pool)
+        for row in synth_tables[ct]:
+            if str(row.get(cc, "")) not in valid_set:
+                row[cc] = rng.choice(valid_pool)
     return synth_tables, info

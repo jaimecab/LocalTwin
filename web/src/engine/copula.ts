@@ -1,4 +1,4 @@
-import type { DataRow, SchemaInfo, TablesMap, TableSchema } from './types';
+import type { DataRow, PrivacyMode, SchemaInfo, TablesMap, TableSchema } from './types';
 import { detectSchemaAndRelationships } from './piiDetector';
 
 const FIRST_NAMES = [
@@ -229,7 +229,13 @@ function synthesizeSingleTable(
         for (let k = 0; k <= i; k++) zVal += L[i][k] * eps[k];
         const u = normCdf(zVal);
         const rawV = sampleQuantile(sortedByCol.get(cp.name)!, u);
-        copulaValues.get(cp.name)!.push(cp.is_int ? Math.round(rawV) : Math.round(rawV * 100) / 100);
+        if (cp.is_int) {
+          copulaValues.get(cp.name)!.push(Math.round(rawV));
+        } else if (Math.abs(rawV) > 0 && Math.abs(rawV) < 0.01) {
+          copulaValues.get(cp.name)!.push(Number(rawV.toPrecision(6)));
+        } else {
+          copulaValues.get(cp.name)!.push(Math.round(rawV * 100) / 100);
+        }
       }
     }
   }
@@ -241,7 +247,8 @@ function synthesizeSingleTable(
       cp.is_sensitive_text ||
       cp.strategy === 'synthetic_pii' ||
       cp.strategy === 'redact_free_text' ||
-      cp.strategy === 'synthetic_token'
+      cp.strategy === 'synthetic_token' ||
+      cp.strategy === 'pseudonym_category'
     ) {
       forbidden.set(
         cp.name,
@@ -250,10 +257,47 @@ function synthesizeSingleTable(
     }
   }
 
+  // Bijective 1:1 pseudonym mappings (preserves frequency distribution, 0% verbatim reuse!)
+  const pseudoMaps = new Map<string, Map<string, string>>();
+  for (const cp of colProfiles) {
+    if (cp.strategy !== 'pseudonym_category') continue;
+    const cn = cp.name;
+    const uniques = [...new Set(rows.map((r) => String(r[cn] ?? '').trim()).filter(Boolean))].sort();
+    const forb = forbidden.get(cn) ?? new Set<string>();
+    const usedSynth = new Set<string>();
+    const map = new Map<string, string>();
+    const colTag = cn.toUpperCase().replace(/[^A-Z]/g, '').slice(0, 6) || 'COL';
+    uniques.forEach((orig, idx0) => {
+      const kIdx = idx0 + 1;
+      let cand = '';
+      if (cp.detected_type === 'suspected_person_name' || cp.detected_type === 'full_name') {
+        for (let attempt = 0; attempt < 80; attempt++) {
+          let tryCand = `${rng.choice(FIRST_NAMES)} ${rng.choice(LAST_NAMES)}`;
+          if (attempt >= 40) tryCand = `${tryCand} ${kIdx}`;
+          if (!forb.has(tryCand.toLowerCase()) && !usedSynth.has(tryCand.toLowerCase())) {
+            cand = tryCand;
+            break;
+          }
+        }
+        if (!cand) cand = `Synthetic Person ${String(kIdx).padStart(3, '0')}`;
+      } else {
+        cand = `CAT_${colTag}_${String(kIdx).padStart(2, '0')}`;
+        let bump = 0;
+        while ((forb.has(cand.toLowerCase()) || usedSynth.has(cand.toLowerCase())) && bump < 99) {
+          bump++;
+          cand = `CAT_${colTag}_${String(kIdx).padStart(2, '0')}_${bump}`;
+        }
+      }
+      usedSynth.add(cand.toLowerCase());
+      map.set(orig, cand);
+    });
+    pseudoMaps.set(cn, map);
+  }
+
   const catPools = new Map<string, Array<string | number | boolean>>();
   const dateRanges = new Map<string, { minMs: number; spanMs: number }>();
   for (const cp of colProfiles) {
-    if (cp.strategy === 'empirical_category') {
+    if (cp.strategy === 'empirical_category' || cp.strategy === 'pseudonym_category') {
       const pool = rows
         .map((r) => r[cp.name])
         .filter((v): v is string | number | boolean => v !== null && v !== undefined && String(v).trim() !== '');
@@ -322,6 +366,13 @@ function synthesizeSingleTable(
           }
           out[cn] = cand;
         }
+      } else if (cp.strategy === 'pseudonym_category') {
+        if (rng.rand() < cp.null_rate) {
+          out[cn] = null;
+        } else {
+          const orig = String(rng.choice(catPools.get(cn)!)).trim();
+          out[cn] = pseudoMaps.get(cn)?.get(orig) ?? `CAT_${String(idx + 1).padStart(5, '0')}`;
+        }
       } else if (cp.strategy === 'synthetic_id') {
         out[cn] = `${prefix}-ID-${String(idx + 1).padStart(5, '0')}`;
       } else if (cp.strategy === 'hash') {
@@ -352,11 +403,22 @@ function synthesizeSingleTable(
 
 export function synthesizeTables(
   tables: TablesMap,
-  options: { scale?: number; seed?: number; schemaInfo?: SchemaInfo } = {}
+  options: {
+    scale?: number;
+    seed?: number;
+    schemaInfo?: SchemaInfo;
+    privacyMode?: PrivacyMode;
+    allowVerbatimColumns?: string[] | Set<string>;
+  } = {}
 ): { synthTables: TablesMap; schemaInfo: SchemaInfo } {
   const scale = options.scale ?? 1.0;
   const seed = options.seed ?? 42;
-  const schemaInfo = options.schemaInfo ?? detectSchemaAndRelationships(tables);
+  const schemaInfo =
+    options.schemaInfo ??
+    detectSchemaAndRelationships(tables, {
+      privacyMode: options.privacyMode ?? 'strict',
+      allowVerbatimColumns: options.allowVerbatimColumns,
+    });
   const rng = makeRng(seed);
 
   // Topological order: parents first
@@ -395,6 +457,17 @@ export function synthesizeTables(
       rng,
       parentPkLists
     );
+  }
+  // Second-pass FK repair for cyclic/mutual FK schemas
+  for (const rel of schemaInfo.relationships) {
+    const validPool = parentPkLists.get(`${rel.parent_table}.${rel.parent_column}`) ?? [];
+    if (!validPool.length || !synthTables[rel.child_table]) continue;
+    const validSet = new Set(validPool);
+    for (const row of synthTables[rel.child_table]) {
+      if (!validSet.has(String(row[rel.child_column] ?? ''))) {
+        row[rel.child_column] = rng.choice(validPool);
+      }
+    }
   }
   return { synthTables, schemaInfo };
 }

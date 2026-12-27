@@ -1,12 +1,14 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
+  AlertTriangle,
   CheckCircle2,
   Database,
   Download,
   FileCheck2,
   KeyRound,
   Link2,
+  Lock,
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
@@ -20,17 +22,18 @@ import { synthesizeTables } from './engine/copula';
 import { DEMO_PACKS } from './engine/demos';
 import { downloadAuditCertificate, exportTablesZip, parseCsvText, parseXlsxFile } from './engine/exporter';
 import { detectSchemaAndRelationships } from './engine/piiDetector';
-import type { AuditReport, SchemaInfo, SynthStrategy, TablesMap } from './engine/types';
+import type { AuditReport, PrivacyMode, SchemaInfo, SynthStrategy, TablesMap } from './engine/types';
 import { CorrelationComparison, OverlayHistogram } from './components/AuditCharts';
 
 type TabMode = 'audit' | 'pii' | 'preview' | 'cli';
 
 const STRATEGY_LABELS: Record<SynthStrategy, string> = {
   synthetic_pii: 'Synthetic PII (disjoint)',
+  pseudonym_category: '1:1 Pseudonym (freq-safe)',
   redact_free_text: 'Redact Free Text',
   synthetic_token: 'Disjoint Token',
   gaussian_copula: 'Gaussian Copula',
-  empirical_category: 'Empirical Category',
+  empirical_category: 'Verbatim Category (approved)',
   empirical_date: 'Empirical Date',
   synthetic_id: 'Mint New ID',
   keep_fk: 'Preserve FK Link',
@@ -41,8 +44,12 @@ const STRATEGY_LABELS: Record<SynthStrategy, string> = {
 export const App: React.FC = () => {
   const fileRef = useRef<HTMLInputElement | null>(null);
   const [activeDemoId, setActiveDemoId] = useState<string>('saas');
+  const [privacyMode, setPrivacyMode] = useState<PrivacyMode>('strict');
+  const [allowVerbatimCols, setAllowVerbatimCols] = useState<string[]>([]);
   const [realTables, setRealTables] = useState<TablesMap>(DEMO_PACKS[0].tables);
-  const [schemaInfo, setSchemaInfo] = useState<SchemaInfo>(() => detectSchemaAndRelationships(DEMO_PACKS[0].tables));
+  const [schemaInfo, setSchemaInfo] = useState<SchemaInfo>(() =>
+    detectSchemaAndRelationships(DEMO_PACKS[0].tables, { privacyMode: 'strict' })
+  );
   const [synthTables, setSynthTables] = useState<TablesMap>({});
   const [audit, setAudit] = useState<AuditReport | null>(null);
   const [activeTable, setActiveTable] = useState<string>('customers');
@@ -52,33 +59,68 @@ export const App: React.FC = () => {
   const [tab, setTab] = useState<TabMode>('audit');
   const [error, setError] = useState<string | null>(null);
 
-  const runSynthesis = (tables: TablesMap, info: SchemaInfo, nextScale = scale, nextSeed = seed) => {
-    const { synthTables: st } = synthesizeTables(tables, { scale: nextScale, seed: nextSeed, schemaInfo: info });
-    const rep = auditTables(tables, st, info);
+  const runSynthesis = (
+    tables: TablesMap,
+    info: SchemaInfo,
+    nextScale = scale,
+    nextSeed = seed,
+    allowList = allowVerbatimCols
+  ) => {
+    const { synthTables: st } = synthesizeTables(tables, {
+      scale: nextScale,
+      seed: nextSeed,
+      schemaInfo: info,
+      privacyMode: info.privacy_mode ?? privacyMode,
+      allowVerbatimColumns: allowList,
+    });
+    const rep = auditTables(tables, st, info, { allowVerbatimColumns: allowList });
     setSynthTables(st);
     setAudit(rep);
   };
 
   useEffect(() => {
-    runSynthesis(realTables, schemaInfo, scale, seed);
+    runSynthesis(realTables, schemaInfo, scale, seed, allowVerbatimCols);
     const tNames = Object.keys(realTables);
     if (tNames.length && !tNames.includes(activeTable)) {
       setActiveTable(tNames[0]);
     }
   }, []);
 
+  const switchPrivacyMode = (nextMode: PrivacyMode) => {
+    setPrivacyMode(nextMode);
+    const info = detectSchemaAndRelationships(realTables, {
+      privacyMode: nextMode,
+      allowVerbatimColumns: allowVerbatimCols,
+    });
+    setSchemaInfo(info);
+    runSynthesis(realTables, info, scale, seed, allowVerbatimCols);
+  };
+
+  const toggleApproveVerbatim = (tname: string, colName: string) => {
+    const key = `${tname}.${colName}`.toLowerCase();
+    const exists = allowVerbatimCols.includes(key);
+    const nextAllow = exists ? allowVerbatimCols.filter((x) => x !== key) : [...allowVerbatimCols, key];
+    setAllowVerbatimCols(nextAllow);
+    const info = detectSchemaAndRelationships(realTables, {
+      privacyMode,
+      allowVerbatimColumns: nextAllow,
+    });
+    setSchemaInfo(info);
+    runSynthesis(realTables, info, scale, seed, nextAllow);
+  };
+
   const loadDemo = (demoId: string) => {
     const pack = DEMO_PACKS.find((d) => d.id === demoId);
     if (!pack) return;
     setError(null);
     setActiveDemoId(demoId);
-    const info = detectSchemaAndRelationships(pack.tables);
+    setAllowVerbatimCols([]);
+    const info = detectSchemaAndRelationships(pack.tables, { privacyMode });
     setRealTables(pack.tables);
     setSchemaInfo(info);
-    const firstTable = Object.keys(pack.tables)[0];
-    setActiveTable(firstTable);
+    setActiveTable(Object.keys(pack.tables)[0]);
     setSelectedCol('');
-    runSynthesis(pack.tables, info, scale, seed);
+    runSynthesis(pack.tables, info, scale, seed, []);
   };
 
   const handleUpload = async (files: File[]) => {
@@ -105,19 +147,29 @@ export const App: React.FC = () => {
         return;
       }
       setActiveDemoId('custom');
-      const info = detectSchemaAndRelationships(next);
+      setAllowVerbatimCols([]);
+      const info = detectSchemaAndRelationships(next, { privacyMode });
       setRealTables(next);
       setSchemaInfo(info);
       setActiveTable(Object.keys(next)[0]);
       setSelectedCol('');
-      runSynthesis(next, info, scale, seed);
+      runSynthesis(next, info, scale, seed, []);
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Failed to parse uploaded file');
     }
   };
 
   const updateStrategy = (tname: string, colName: string, nextStrat: SynthStrategy) => {
+    const key = `${tname}.${colName}`.toLowerCase();
+    const nextAllow =
+      nextStrat === 'empirical_category'
+        ? [...new Set([...allowVerbatimCols, key])]
+        : allowVerbatimCols.filter((x) => x !== key);
+    setAllowVerbatimCols(nextAllow);
+
     const clone: SchemaInfo = {
+      ...schemaInfo,
+      allow_verbatim_columns: nextAllow,
       relationships: [...schemaInfo.relationships],
       tables: {
         ...schemaInfo.tables,
@@ -130,7 +182,7 @@ export const App: React.FC = () => {
       },
     };
     setSchemaInfo(clone);
-    runSynthesis(realTables, clone, scale, seed);
+    runSynthesis(realTables, clone, scale, seed, nextAllow);
   };
 
   const tableReport = audit?.tables[activeTable];
@@ -142,20 +194,25 @@ export const App: React.FC = () => {
     [schemaInfo]
   );
 
+  const reviewColsCount = useMemo(
+    () => Object.values(schemaInfo.tables).reduce((acc, ts) => acc + ts.columns.filter((c) => c.needs_review).length, 0),
+    [schemaInfo]
+  );
+
   const s = audit?.summary;
 
   return (
-    <div className="h-full w-full flex flex-col bg-slate-950 text-slate-100 overflow-hidden">
-      {/* Top Bar */}
-      <header className="h-14 shrink-0 border-b border-slate-800 bg-slate-950/95 px-4 flex items-center justify-between gap-3">
-        <div className="flex items-center gap-3 min-w-0">
+    <div className="min-h-screen w-full flex flex-col bg-[#080d0c] text-slate-100">
+      {/* Audit Instrument Header */}
+      <header className="shrink-0 border-b border-slate-800 bg-[#0c1412] px-4 py-2.5 flex flex-wrap items-center justify-between gap-2.5">
+        <div className="flex flex-wrap items-center gap-3 min-w-0">
           <div className="flex items-center gap-2 pr-3 border-r border-slate-800 shrink-0">
-            <div className="w-7 h-7 rounded-lg bg-gradient-to-br from-emerald-400 to-cyan-500 flex items-center justify-center shadow-lg shadow-emerald-500/20">
-              <ShieldCheck className="w-4 h-4 text-slate-950 stroke-[2.5]" />
+            <div className="w-8 h-8 rounded border border-emerald-400/50 bg-emerald-400/10 flex items-center justify-center">
+              <ShieldCheck className="w-4 h-4 text-emerald-300 stroke-[2.2]" />
             </div>
             <div className="leading-none">
-              <div className="font-semibold text-sm text-white tracking-tight">LocalTwin</div>
-              <div className="text-[10px] text-slate-400 font-medium">v0.2 · APACHE-2.0</div>
+              <div className="font-mono font-bold text-sm text-white tracking-tight">LOCAL<span className="text-emerald-400">TWIN</span></div>
+              <div className="text-[10px] text-slate-400 font-mono">v0.3.0 · APACHE-2.0</div>
             </div>
           </div>
 
@@ -163,11 +220,12 @@ export const App: React.FC = () => {
             {DEMO_PACKS.map((d) => (
               <button
                 key={d.id}
+                type="button"
                 onClick={() => loadDemo(d.id)}
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-[11px] font-medium border whitespace-nowrap transition ${
+                className={`inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] font-medium border whitespace-nowrap transition ${
                   activeDemoId === d.id
-                    ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-200'
-                    : 'border-slate-800 bg-slate-900 hover:bg-slate-800 text-slate-300'
+                    ? 'border-emerald-500/60 bg-emerald-500/15 text-emerald-200'
+                    : 'border-slate-800 bg-slate-950 hover:border-slate-600 text-slate-300'
                 }`}
               >
                 <Sparkles className="w-3 h-3" />
@@ -177,18 +235,34 @@ export const App: React.FC = () => {
           </div>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
-          <span className="hidden xl:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold border border-emerald-500/40 bg-emerald-500/10 text-emerald-300">
-            <ShieldCheck className="w-3.5 h-3.5" />
-            100% Client-Side · Zero Uploads
-          </span>
+        <div className="flex flex-wrap items-center gap-2 min-w-0">
+          {/* Strict / Balanced Privacy Mode */}
+          <div className="flex items-center rounded border border-slate-700 bg-slate-950 p-0.5 font-mono text-[10.5px]" role="group" aria-label="Privacy policy mode">
+            <button
+              type="button"
+              aria-pressed={privacyMode === 'strict'}
+              onClick={() => switchPrivacyMode('strict')}
+              className={`flex items-center gap-1 px-2 py-1 rounded-sm ${privacyMode === 'strict' ? 'bg-emerald-500/20 text-emerald-300 font-bold' : 'text-slate-400 hover:text-white'}`}
+            >
+              <Lock className="w-3 h-3" /> Strict
+            </button>
+            <button
+              type="button"
+              aria-pressed={privacyMode === 'balanced'}
+              onClick={() => switchPrivacyMode('balanced')}
+              className={`px-2 py-1 rounded-sm ${privacyMode === 'balanced' ? 'bg-amber-500/20 text-amber-300 font-bold' : 'text-slate-400 hover:text-white'}`}
+            >
+              Balanced
+            </button>
+          </div>
 
-          <div className="flex items-center gap-1 bg-slate-900 border border-slate-800 rounded-md px-1.5 py-1 text-[11px]">
+          <div className="flex items-center gap-1 bg-slate-950 border border-slate-800 rounded px-1 py-0.5 font-mono text-[10.5px]">
             {[1, 2, 5].map((m) => (
               <button
                 key={m}
+                type="button"
                 onClick={() => { setScale(m); runSynthesis(realTables, schemaInfo, m, seed); }}
-                className={`px-1.5 py-0.5 rounded font-mono ${scale === m ? 'bg-cyan-400 text-slate-950 font-bold' : 'text-slate-400 hover:text-white'}`}
+                className={`px-1.5 py-0.5 rounded-sm ${scale === m ? 'bg-cyan-400 text-slate-950 font-bold' : 'text-slate-400 hover:text-white'}`}
               >
                 {m}x
               </button>
@@ -196,32 +270,35 @@ export const App: React.FC = () => {
           </div>
 
           <button
+            type="button"
             onClick={() => {
               const ns = seed + 1;
               setSeed(ns);
               runSynthesis(realTables, schemaInfo, scale, ns);
             }}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md bg-emerald-400 hover:bg-emerald-300 text-slate-950 text-xs font-semibold transition"
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded bg-emerald-400 hover:bg-emerald-300 text-slate-950 font-mono text-[11px] font-bold transition"
           >
-            <RefreshCw className="w-3.5 h-3.5" />
-            <span>Synthesize</span>
+            <RefreshCw className="w-3 h-3" />
+            <span>Re-seed</span>
           </button>
 
           {audit && (
             <>
               <button
+                type="button"
                 onClick={() => exportTablesZip(synthTables, audit)}
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-slate-700 bg-slate-900 hover:bg-slate-800 text-xs text-slate-200"
+                className="inline-flex items-center gap-1 px-2 py-1.5 rounded border border-slate-700 bg-slate-900 hover:bg-slate-800 font-mono text-[11px] text-slate-200"
               >
-                <Download className="w-3.5 h-3.5 text-cyan-400" />
+                <Download className="w-3 h-3 text-cyan-400" />
                 <span>.ZIP</span>
               </button>
               <button
+                type="button"
                 onClick={() => downloadAuditCertificate(realTables, synthTables, audit, seed)}
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 text-xs text-emerald-200"
+                className="inline-flex items-center gap-1 px-2 py-1.5 rounded border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 font-mono text-[11px] text-emerald-200"
               >
-                <FileCheck2 className="w-3.5 h-3.5" />
-                <span>Audit .HTML</span>
+                <FileCheck2 className="w-3 h-3" />
+                <span>Cert .HTML</span>
               </button>
             </>
           )}
@@ -229,11 +306,11 @@ export const App: React.FC = () => {
       </header>
 
       {/* Main Layout */}
-      <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-[260px_minmax(0,1fr)] overflow-hidden">
+      <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-[248px_minmax(0,1fr)]">
         {/* Sidebar */}
-        <aside className="border-r border-slate-800 bg-slate-950/90 flex flex-col min-h-0">
+        <aside className="border-b lg:border-b-0 lg:border-r border-slate-800 bg-[#0b1210] flex flex-col">
           <div className="p-3 border-b border-slate-800 flex items-center justify-between">
-            <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-300">
+            <div className="flex items-center gap-1.5 font-mono text-[11px] font-bold uppercase tracking-wider text-slate-300">
               <Database className="w-3.5 h-3.5 text-emerald-400" />
               <span>Tables ({Object.keys(realTables).length})</span>
             </div>
@@ -242,16 +319,18 @@ export const App: React.FC = () => {
               type="file"
               accept=".csv,.tsv,.json,.xlsx"
               multiple
+              aria-label="Upload CSV, TSV, JSON, or XLSX files"
               hidden
               onChange={(e) => {
                 const fs = Array.from(e.target.files ?? []);
-                if (fs.length) handleUpload(fs);
+                if (fs.length) void handleUpload(fs);
                 e.target.value = '';
               }}
             />
             <button
+              type="button"
               onClick={() => fileRef.current?.click()}
-              className="inline-flex items-center gap-1 px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-[11px] text-slate-200"
+              className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-700 bg-slate-900 hover:bg-slate-800 font-mono text-[10.5px] text-slate-200"
             >
               <Upload className="w-3 h-3 text-emerald-400" />
               Drop Files
@@ -261,26 +340,35 @@ export const App: React.FC = () => {
           <div className="flex-1 overflow-auto p-2 space-y-1.5">
             {Object.entries(schemaInfo.tables).map(([tname, ts]) => {
               const piiCount = ts.columns.filter((c) => c.is_pii).length;
+              const revCount = ts.columns.filter((c) => c.needs_review).length;
               const isSelected = activeTable === tname;
               return (
                 <button
                   key={tname}
+                  type="button"
                   onClick={() => { setActiveTable(tname); setSelectedCol(''); }}
-                  className={`w-full text-left rounded-lg border px-2.5 py-2 transition ${
+                  className={`w-full text-left rounded border px-2.5 py-2 transition ${
                     isSelected
-                      ? 'border-emerald-500/50 bg-emerald-950/25'
-                      : 'border-slate-800 bg-slate-900/50 hover:bg-slate-800/60'
+                      ? 'border-emerald-500/60 bg-emerald-950/30'
+                      : 'border-slate-800 bg-slate-950 hover:border-slate-700'
                   }`}
                 >
                   <div className="flex items-center justify-between gap-1">
                     <span className="font-mono text-xs font-semibold text-white truncate">{tname}</span>
-                    {piiCount > 0 && (
-                      <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-rose-500/20 text-rose-300 border border-rose-500/40 shrink-0">
-                        {piiCount} PII
-                      </span>
-                    )}
+                    <div className="flex items-center gap-1 shrink-0">
+                      {piiCount > 0 && (
+                        <span className="px-1 py-0.5 rounded text-[9px] font-mono font-bold bg-rose-500/20 text-rose-300 border border-rose-500/40">
+                          {piiCount} PII
+                        </span>
+                      )}
+                      {revCount > 0 && (
+                        <span className="px-1 py-0.5 rounded text-[9px] font-mono font-bold bg-amber-500/20 text-amber-300 border border-amber-500/40">
+                          {revCount} REV
+                        </span>
+                      )}
+                    </div>
                   </div>
-                  <div className="text-[10px] text-slate-400 mt-0.5">
+                  <div className="font-mono text-[10px] text-slate-400 mt-0.5">
                     {ts.row_count} → {(synthTables[tname] ?? []).length} rows · {ts.columns.length} cols
                   </div>
                   <div className="flex flex-wrap gap-1 mt-1.5">
@@ -300,40 +388,46 @@ export const App: React.FC = () => {
             })}
           </div>
 
-          <div className="border-t border-slate-800 p-3 space-y-2 text-[11px] bg-slate-900/40">
+          <div className="border-t border-slate-800 p-3 space-y-1.5 font-mono text-[10.5px] bg-slate-950/60">
             <div className="flex items-center justify-between">
-              <span className="text-slate-400">PII Columns Caught</span>
-              <span className="font-mono font-bold text-rose-300">{totalPiiCols}</span>
+              <span className="text-slate-400">PII / Suspected Names</span>
+              <span className="font-bold text-rose-300">{totalPiiCols}</span>
+            </div>
+            <div className="flex items-center justify-between">
+              <span className="text-slate-400">Flagged for Review</span>
+              <span className="font-bold text-amber-300">{reviewColsCount}</span>
             </div>
             <div className="flex items-center justify-between">
               <span className="text-slate-400">FK Links Preserved</span>
-              <span className="font-mono font-bold text-cyan-300">{schemaInfo.relationships.length}</span>
+              <span className="font-bold text-cyan-300">{schemaInfo.relationships.length}</span>
             </div>
             <div className="flex items-center justify-between">
               <span className="text-slate-400">PRNG Seed</span>
-              <span className="font-mono text-slate-200">{seed}</span>
+              <span className="text-slate-200">{seed}</span>
             </div>
           </div>
         </aside>
 
         {/* Main Panel */}
-        <main className="flex flex-col min-h-0 overflow-hidden">
-          {/* Tab Strip */}
-          <div className="shrink-0 border-b border-slate-800 bg-slate-900/50 px-5 py-2.5 flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-1.5">
+        <main className="flex flex-col min-w-0">
+          <div className="shrink-0 border-b border-slate-800 bg-[#0c1412] px-4 py-2 flex flex-wrap items-center justify-between gap-2 overflow-x-auto">
+            <div className="flex items-center gap-1" role="tablist" aria-label="LocalTwin views">
               {([
-                ['audit', 'Privacy & Fidelity Audit', Activity],
-                ['pii', 'PII Radar & Schema', ShieldAlert],
-                ['preview', 'Real vs Synthetic', Table2],
-                ['cli', 'CLI / CI-CD Export', Terminal],
+                ['audit', 'Privacy Audit', Activity],
+                ['pii', `Review & Schema (${reviewColsCount} rev)`, ShieldAlert],
+                ['preview', 'Real vs Synth Diff', Table2],
+                ['cli', 'Python CLI', Terminal],
               ] as const).map(([id, label, Icon]) => (
                 <button
                   key={id}
+                  type="button"
+                  role="tab"
+                  aria-selected={tab === id}
                   onClick={() => setTab(id)}
-                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium border transition ${
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded font-mono text-[11px] font-semibold border whitespace-nowrap transition ${
                     tab === id
-                      ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-200'
-                      : 'border-transparent text-slate-400 hover:bg-slate-800 hover:text-slate-200'
+                      ? 'bg-emerald-500/15 border-emerald-500/50 text-emerald-200'
+                      : 'border-transparent text-slate-400 hover:bg-slate-900 hover:text-slate-200'
                   }`}
                 >
                   <Icon className="w-3.5 h-3.5" />
@@ -341,63 +435,84 @@ export const App: React.FC = () => {
                 </button>
               ))}
             </div>
-            <div className="text-[11px] font-mono text-slate-400">
-              Active Table: <span className="text-white font-semibold">{activeTable}</span>
+            <div className="font-mono text-[10.5px] text-slate-400">
+              Table: <span className="text-white font-semibold">{activeTable}</span> · CSV: BOM / `;` / `,` / `\t`
             </div>
           </div>
 
           {error && (
-            <div className="mx-5 mt-3 text-xs text-rose-200 bg-rose-500/10 border border-rose-500/40 rounded-lg px-3 py-2">
+            <div role="alert" className="mx-4 mt-3 font-mono text-xs text-rose-200 bg-rose-500/10 border border-rose-500/40 rounded px-3 py-2">
               {error}
             </div>
           )}
 
-          <div className="flex-1 overflow-auto p-5 space-y-4">
+          <div className="flex-1 overflow-auto p-4 space-y-4">
             {/* Hero KPI Strip */}
             {s && (
-              <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-                <div className="rounded-xl border border-emerald-500/30 bg-emerald-950/15 p-3.5">
-                  <div className="flex items-center justify-between text-[10px] uppercase tracking-wider text-emerald-300 font-semibold">
-                    <span>Exact-Row Leakage</span>
-                    <CheckCircle2 className="w-3.5 h-3.5" />
+              <div className="grid grid-cols-2 xl:grid-cols-4 gap-2.5">
+                <div className={`rounded border p-3 ${s.pass_privacy ? 'border-emerald-500/40 bg-emerald-950/20' : 'border-rose-500/50 bg-rose-950/20'}`}>
+                  <div className={`flex items-center justify-between font-mono text-[10px] uppercase tracking-wider font-semibold ${s.pass_privacy ? 'text-emerald-300' : 'text-rose-300'}`}>
+                    <span>Privacy Gate</span>
+                    {s.pass_privacy ? <CheckCircle2 className="w-3.5 h-3.5" /> : <AlertTriangle className="w-3.5 h-3.5" />}
                   </div>
-                  <div className="text-2xl font-mono font-bold text-emerald-300 mt-1">{s.exact_row_leakage_pct.toFixed(2)}%</div>
-                  <div className="text-[10px] text-slate-400 mt-0.5">0 real rows copied verbatim</div>
-                </div>
-                <div className="rounded-xl border border-emerald-500/30 bg-emerald-950/15 p-3.5">
-                  <div className="flex items-center justify-between text-[10px] uppercase tracking-wider text-emerald-300 font-semibold">
-                    <span>Real PII Leakage</span>
-                    <ShieldCheck className="w-3.5 h-3.5" />
+                  <div className={`text-xl font-mono font-bold mt-1 ${s.pass_privacy ? 'text-emerald-300' : 'text-rose-300'}`}>
+                    {s.pass_privacy ? 'PASS (0%)' : 'REVIEW FAIL'}
                   </div>
-                  <div className="text-2xl font-mono font-bold text-emerald-300 mt-1">{s.pii_token_leakage_pct.toFixed(2)}%</div>
-                  <div className="text-[10px] text-slate-400 mt-0.5">Text reuse: {s.verbatim_text_reuse_pct.toFixed(2)}% · Not formal DP</div>
+                  <div className="text-[10px] font-mono text-slate-400 mt-0.5">
+                    Heuristic only · Not formal DP
+                  </div>
                 </div>
-                <div className="rounded-xl border border-cyan-500/30 bg-cyan-950/15 p-3.5">
-                  <div className="text-[10px] uppercase tracking-wider text-cyan-300 font-semibold">Statistical Fidelity</div>
-                  <div className="text-2xl font-mono font-bold text-cyan-300 mt-1">{s.statistical_fidelity_pct.toFixed(1)}%</div>
-                  <div className="text-[10px] text-slate-400 mt-0.5">Corr. preservation: {s.correlation_preservation_pct.toFixed(1)}%</div>
+                <div className="rounded border border-slate-800 bg-[#0c1412] p-3">
+                  <div className="flex items-center justify-between font-mono text-[10px] uppercase tracking-wider text-slate-400 font-semibold">
+                    <span>PII / Entity Reuse</span>
+                    <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
+                  </div>
+                  <div className={`text-xl font-mono font-bold mt-1 ${s.pii_token_leakage_pct > 0 || s.suspected_entity_reuse_pct > 0 ? 'text-rose-400' : 'text-emerald-300'}`}>
+                    {s.pii_token_leakage_pct.toFixed(2)}%
+                  </div>
+                  <div className="text-[10px] font-mono text-slate-400 mt-0.5">
+                    Entity: {s.suspected_entity_reuse_pct.toFixed(1)}% · Text: {s.verbatim_text_reuse_pct.toFixed(1)}%
+                  </div>
                 </div>
-                <div className="rounded-xl border border-amber-500/30 bg-amber-950/15 p-3.5">
-                  <div className="text-[10px] uppercase tracking-wider text-amber-300 font-semibold">FK Integrity</div>
-                  <div className="text-2xl font-mono font-bold text-amber-300 mt-1">{s.fk_integrity_pct.toFixed(1)}%</div>
-                  <div className="text-[10px] text-slate-400 mt-0.5">Median DCR: {s.median_dcr.toFixed(3)} · {s.total_synth_rows} rows</div>
+                <div className="rounded border border-slate-800 bg-[#0c1412] p-3">
+                  <div className="font-mono text-[10px] uppercase tracking-wider text-cyan-300 font-semibold">Statistical Fidelity</div>
+                  <div className="text-xl font-mono font-bold text-cyan-300 mt-1">{s.statistical_fidelity_pct.toFixed(1)}%</div>
+                  <div className="text-[10px] font-mono text-slate-400 mt-0.5">Corr: {s.correlation_preservation_pct.toFixed(1)}%</div>
+                </div>
+                <div className="rounded border border-slate-800 bg-[#0c1412] p-3">
+                  <div className="font-mono text-[10px] uppercase tracking-wider text-amber-300 font-semibold">FK Integrity</div>
+                  <div className="text-xl font-mono font-bold text-amber-300 mt-1">{s.fk_integrity_pct.toFixed(1)}%</div>
+                  <div className="text-[10px] font-mono text-slate-400 mt-0.5">DCR: {s.median_dcr.toFixed(3)} · {s.total_synth_rows} rows</div>
                 </div>
               </div>
             )}
 
-            {/* TAB 1: Privacy & Fidelity Audit */}
+            {/* Honest Warnings Banner */}
+            {s && s.warnings.length > 0 && (
+              <div className="rounded border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-[11px] text-amber-100">
+                <div className="font-mono text-[10px] font-bold uppercase tracking-wider text-amber-300 mb-1">
+                  Conservative Classification Warnings ({s.warnings.length})
+                </div>
+                <ul className="list-disc pl-4 space-y-0.5">
+                  {s.warnings.slice(0, 4).map((w, i) => <li key={i}>{w}</li>)}
+                </ul>
+              </div>
+            )}
+
+            {/* TAB 1: Audit */}
             {tab === 'audit' && tableReport && (
-              <div className="grid grid-cols-1 xl:grid-cols-[minmax(0,1.2fr)_minmax(0,0.9fr)] gap-4">
-                <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-4 space-y-3">
+              <div className="grid grid-cols-1 xl:grid-cols-[minmax(0,1.2fr)_minmax(0,0.9fr)] gap-3">
+                <div className="rounded border border-slate-800 bg-[#0c1412] p-4 space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div>
-                      <h3 className="text-sm font-semibold text-white">Real vs Synthetic Distribution</h3>
+                      <h3 className="font-mono text-xs font-bold uppercase tracking-wider text-white">Real vs Synthetic Distribution</h3>
                       <p className="text-[11px] text-slate-400">Rank Gaussian Copula quantile fidelity (zero CDN SVG).</p>
                     </div>
                     <select
+                      aria-label="Select numeric column for histogram"
                       value={activeHistCol}
                       onChange={(e) => setSelectedCol(e.target.value)}
-                      className="rounded-md bg-slate-950 border border-slate-700 px-2.5 py-1 text-xs font-mono text-cyan-200"
+                      className="rounded bg-slate-950 border border-slate-700 px-2.5 py-1 text-xs font-mono text-cyan-200"
                     >
                       {numericCols.map((c) => <option key={c} value={c}>{c}</option>)}
                     </select>
@@ -407,19 +522,18 @@ export const App: React.FC = () => {
                     realRows={realTables[activeTable] ?? []}
                     synthRows={synthTables[activeTable] ?? []}
                   />
-                  {/* Column Fidelity Chips */}
                   <div className="flex flex-wrap gap-1.5 pt-2 border-t border-slate-800">
                     {Object.entries(tableReport.column_fidelity).map(([cn, score]) => (
-                      <span key={cn} className="px-2 py-0.5 rounded-full bg-slate-950 border border-slate-800 text-[10px] font-mono text-slate-300">
+                      <span key={cn} className="px-2 py-0.5 rounded bg-slate-950 border border-slate-800 text-[10px] font-mono text-slate-300">
                         {cn}: <b className="text-cyan-300">{score.toFixed(1)}%</b>
                       </span>
                     ))}
                   </div>
                 </div>
 
-                <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-4 space-y-3">
+                <div className="rounded border border-slate-800 bg-[#0c1412] p-4 space-y-3">
                   <div>
-                    <h3 className="text-sm font-semibold text-white">Pearson Correlation Preservation</h3>
+                    <h3 className="font-mono text-xs font-bold uppercase tracking-wider text-white">Pearson Correlation Preservation</h3>
                     <p className="text-[11px] text-slate-400">Cross-column dependencies retained without copying rows.</p>
                   </div>
                   <CorrelationComparison
@@ -430,58 +544,85 @@ export const App: React.FC = () => {
               </div>
             )}
 
-            {/* TAB 2: PII Radar & Schema Map */}
+            {/* TAB 2: Interactive Privacy Classification & Review Workbench */}
             {tab === 'pii' && schemaInfo.tables[activeTable] && (
-              <div className="rounded-xl border border-slate-800 bg-slate-900/60 overflow-hidden">
+              <div className="rounded border border-slate-800 bg-[#0c1412] overflow-x-auto">
                 <table className="w-full text-left text-xs border-collapse">
-                  <thead className="bg-slate-950 border-b border-slate-800 text-[10px] uppercase tracking-wider text-slate-400">
+                  <thead className="bg-slate-950 border-b border-slate-800 font-mono text-[10px] uppercase tracking-wider text-slate-400">
                     <tr>
-                      <th className="px-4 py-2.5">Column</th>
-                      <th className="px-4 py-2.5">Detected Type</th>
-                      <th className="px-4 py-2.5">Real Sample</th>
-                      <th className="px-4 py-2.5">Synthetic Sample</th>
-                      <th className="px-4 py-2.5">Synthesis Strategy</th>
+                      <th className="px-3 py-2.5">Column &amp; Reason</th>
+                      <th className="px-3 py-2.5">Tier</th>
+                      <th className="px-3 py-2.5">Real → Synth</th>
+                      <th className="px-3 py-2.5">Strategy</th>
+                      <th className="px-3 py-2.5 text-right">Review</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-800/70">
                     {schemaInfo.tables[activeTable].columns.map((cp) => {
                       const realVal = String((realTables[activeTable]?.[0] ?? {})[cp.name] ?? '—');
                       const synthVal = String((synthTables[activeTable]?.[0] ?? {})[cp.name] ?? '—');
+                      const colKey = `${activeTable}.${cp.name}`.toLowerCase();
+                      const isApproved = allowVerbatimCols.includes(colKey);
+                      const isFlagged = Boolean(cp.needs_review);
                       return (
-                        <tr key={cp.name} className="hover:bg-slate-800/30">
-                          <td className="px-4 py-2 font-mono font-semibold text-white">
-                            {cp.name}
-                            {cp.fk_target && (
-                              <span className="ml-2 text-[9px] text-cyan-300 font-normal">→ {cp.fk_target}</span>
+                        <tr key={cp.name} className="hover:bg-slate-900/50">
+                          <td className="px-3 py-2 max-w-[260px]">
+                            <div className="font-mono font-semibold text-white">
+                              {cp.name}
+                              {cp.fk_target && (
+                                <span className="ml-1.5 text-[9.5px] text-cyan-300 font-normal">→ {cp.fk_target}</span>
+                              )}
+                            </div>
+                            {cp.review_reason && (
+                              <div className="text-[10px] text-amber-200/80 mt-0.5 leading-snug">{cp.review_reason}</div>
                             )}
                           </td>
-                          <td className="px-4 py-2">
-                            <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase border ${
+                          <td className="px-3 py-2 whitespace-nowrap">
+                            <span className={`px-1.5 py-0.5 rounded font-mono text-[9.5px] font-bold uppercase border ${
                               cp.is_pii
                                 ? 'bg-rose-500/15 border-rose-500/40 text-rose-300'
+                                : isFlagged
+                                ? 'bg-amber-500/15 border-amber-500/40 text-amber-300'
                                 : cp.detected_type === 'numeric'
                                 ? 'bg-cyan-500/15 border-cyan-500/40 text-cyan-300'
-                                : 'bg-slate-800 border-slate-700 text-slate-300'
+                                : 'bg-slate-900 border-slate-700 text-slate-300'
                             }`}>
                               {cp.detected_type}
                             </span>
                           </td>
-                          <td className={`px-4 py-2 font-mono text-[11px] truncate max-w-[190px] ${cp.is_pii ? 'text-rose-300' : 'text-slate-300'}`}>
-                            {realVal}
+                          <td className="px-3 py-2 font-mono text-[10.5px] max-w-[240px]">
+                            <span className={cp.is_pii || isFlagged ? 'text-rose-300' : 'text-slate-400'}>{realVal.slice(0, 26)}</span>
+                            <span className="text-slate-600 mx-1">→</span>
+                            <span className={cp.strategy === 'drop' ? 'text-slate-500' : 'text-emerald-300'}>
+                              {cp.strategy === 'drop' ? '(dropped)' : synthVal.slice(0, 26)}
+                            </span>
                           </td>
-                          <td className={`px-4 py-2 font-mono text-[11px] truncate max-w-[190px] ${cp.is_pii ? 'text-emerald-300' : 'text-amber-200'}`}>
-                            {cp.strategy === 'drop' ? '(dropped)' : synthVal}
-                          </td>
-                          <td className="px-4 py-2">
+                          <td className="px-3 py-2">
                             <select
+                              aria-label={`Strategy for column ${cp.name}`}
                               value={cp.strategy}
                               onChange={(e) => updateStrategy(activeTable, cp.name, e.target.value as SynthStrategy)}
-                              className="rounded bg-slate-950 border border-slate-700 px-2 py-1 text-[11px] text-slate-200"
+                              className="rounded bg-slate-950 border border-slate-700 px-2 py-1 font-mono text-[10.5px] text-slate-200"
                             >
                               {Object.entries(STRATEGY_LABELS).map(([k, lbl]) => (
                                 <option key={k} value={k}>{lbl}</option>
                               ))}
                             </select>
+                          </td>
+                          <td className="px-3 py-2 text-right whitespace-nowrap">
+                            {['suspected_person_name', 'ambiguous_string', 'categorical'].includes(cp.detected_type) && cp.strategy !== 'keep_fk' && (
+                              <button
+                                type="button"
+                                onClick={() => toggleApproveVerbatim(activeTable, cp.name)}
+                                className={`rounded border px-2 py-1 font-mono text-[10px] font-semibold ${
+                                  isApproved
+                                    ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-300'
+                                    : 'border-slate-700 bg-slate-950 text-slate-300 hover:border-amber-400/60'
+                                }`}
+                              >
+                                {isApproved ? 'Approved ✓' : 'Approve Verbatim'}
+                              </button>
+                            )}
                           </td>
                         </tr>
                       );
@@ -491,64 +632,76 @@ export const App: React.FC = () => {
               </div>
             )}
 
-            {/* TAB 3: Side-by-Side Real vs Synthetic Preview */}
-            {tab === 'preview' && (
-              <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
-                {(['Real Source (Red = PII)', 'Synthetic Twin (Emerald = Disjoint Fake)'] as const).map((heading, idx) => {
-                  const rows = (idx === 0 ? realTables[activeTable] : synthTables[activeTable]) ?? [];
-                  const cols = rows.length ? Object.keys(rows[0]).slice(0, 6) : [];
-                  const piiSet = new Set(schemaInfo.tables[activeTable]?.columns.filter((c) => c.is_pii).map((c) => c.name));
-                  return (
-                    <div key={heading} className="rounded-xl border border-slate-800 bg-slate-900/60 overflow-hidden">
-                      <div className={`px-4 py-2 border-b border-slate-800 text-[11px] font-semibold ${idx === 0 ? 'text-rose-300 bg-rose-950/20' : 'text-emerald-300 bg-emerald-950/20'}`}>
-                        {heading} — Showing {Math.min(10, rows.length)} of {rows.length} rows
-                      </div>
-                      <div className="overflow-auto">
-                        <table className="w-full text-left text-[11px] border-collapse">
-                          <thead className="bg-slate-950 border-b border-slate-800">
-                            <tr>
-                              {cols.map((c) => (
-                                <th key={c} className="px-2.5 py-2 font-mono text-slate-400 font-semibold">{c}</th>
-                              ))}
-                            </tr>
-                          </thead>
-                          <tbody className="divide-y divide-slate-800/60">
-                            {rows.slice(0, 10).map((r, ri) => (
-                              <tr key={ri} className="hover:bg-slate-800/40">
-                                {cols.map((c) => (
-                                  <td key={c} className={`px-2.5 py-1.5 font-mono whitespace-nowrap ${piiSet.has(c) ? (idx === 0 ? 'text-rose-300' : 'text-emerald-300') : 'text-slate-300'}`}>
-                                    {String(r[c] ?? '—')}
-                                  </td>
-                                ))}
-                              </tr>
-                            ))}
-                          </tbody>
-                        </table>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
+            {/* TAB 3: Side-by-Side Real vs Synthetic Diff Viewer */}
+            {tab === 'preview' && (() => {
+              const rRows = realTables[activeTable] ?? [];
+              const sRows = synthTables[activeTable] ?? [];
+              const cols = rRows.length ? Object.keys(rRows[0]).slice(0, 6) : [];
+              const piiSet = new Set(schemaInfo.tables[activeTable]?.columns.filter((c) => c.is_pii || c.needs_review).map((c) => c.name));
+              return (
+                <div className="rounded border border-slate-800 bg-[#0c1412] overflow-x-auto">
+                  <div className="px-3 py-2 border-b border-slate-800 font-mono text-[10.5px] text-slate-300 flex flex-wrap justify-between gap-2">
+                    <span>Inline Cell Diff (first 8 rows) — Replaced PII / Pseudonymized values highlighted</span>
+                    <span className="text-emerald-300">Red = Real · Emerald = Replaced Synthetic</span>
+                  </div>
+                  <table className="w-full text-left font-mono text-[10.5px] border-collapse">
+                    <thead className="bg-slate-950 border-b border-slate-800 text-slate-400">
+                      <tr>
+                        <th className="px-2.5 py-2">#</th>
+                        {cols.map((c) => <th key={c} className="px-2.5 py-2">{c}</th>)}
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-800/60">
+                      {rRows.slice(0, 8).map((r, ri) => {
+                        const sr = sRows[ri] ?? {};
+                        return (
+                          <tr key={ri} className="hover:bg-slate-900/40">
+                            <td className="px-2.5 py-2 text-slate-500">{ri + 1}</td>
+                            {cols.map((c) => {
+                              const rv = String(r[c] ?? '—');
+                              const sv = String(sr[c] ?? '—');
+                              const changed = rv !== sv;
+                              return (
+                                <td key={c} className="px-2.5 py-2 whitespace-nowrap">
+                                  {changed ? (
+                                    <div className="space-y-0.5">
+                                      <div className={piiSet.has(c) ? 'text-rose-400 line-through opacity-80' : 'text-slate-500 line-through'}>{rv.slice(0, 22)}</div>
+                                      <div className="text-emerald-300 font-semibold">{sv.slice(0, 22)}</div>
+                                    </div>
+                                  ) : (
+                                    <span className="text-slate-300">{rv.slice(0, 22)}</span>
+                                  )}
+                                </td>
+                              );
+                            })}
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              );
+            })()}
 
-            {/* TAB 4: CLI / CI-CD Export */}
+            {/* TAB 4: CLI */}
             {tab === 'cli' && (
-              <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-5 space-y-3 max-w-3xl">
-                <h3 className="text-sm font-semibold text-white">Zero-Dependency Python CLI (CI/CD Ready)</h3>
+              <div className="rounded border border-slate-800 bg-[#0c1412] p-5 space-y-3 max-w-3xl">
+                <h3 className="font-mono text-sm font-bold text-white">Zero-Dependency Python CLI (Strict Mode Default)</h3>
                 <p className="text-xs text-slate-400">
-                  Run the exact same Rank Gaussian Copula + PII detector + audit certificate generator headless inside GitHub Actions or air-gapped servers (pure Python 3.10+ stdlib, 0 external packages).
+                  Pure Python 3.10+ stdlib (0 external packages). Handles UTF-8 BOM, European `;` CSVs, RFC 4180 quoted newlines, cyclic FKs, low-cardinality repeated person names, and opaque string columns.
                 </p>
-                <pre className="rounded-lg bg-slate-950 border border-slate-800 p-4 text-xs font-mono text-emerald-300 overflow-auto">
+                <pre className="rounded bg-slate-950 border border-slate-800 p-4 text-xs font-mono text-emerald-300 overflow-auto">
 {`pip install git+https://github.com/jaimecab/LocalTwin.git
 
-# Synthesize CSV/JSON/SQLite directory & emit HTML audit certificate
+# Strict mode (default): pseudonymizes ambiguous text & suspected names
 localtwin synth ./prod_export \\
   --out ./ci_synthetic_seed \\
-  --scale ${scale}.0 \\
-  --seed ${seed} \\
+  --privacy-mode strict \\
+  --allow-verbatim status,custom_tier \\
+  --scale ${scale}.0 --seed ${seed} \\
   --audit ./localtwin_audit_certificate.html
 
-# Audit an existing real vs synthetic dataset
+# Independent audit (exits 2 if ANY leakage or unreviewed verbatim reuse found)
 localtwin audit ./prod_export ./ci_synthetic_seed --json audit.json`}
                 </pre>
               </div>

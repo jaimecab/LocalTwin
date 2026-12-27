@@ -32,10 +32,16 @@ def load_tables_from_path(src: Path) -> dict[str, list[dict[str, Any]]]:
     for fp in files:
         ext = fp.suffix.lower()
         if ext in {".csv", ".tsv"}:
-            delim = "\t" if ext == ".tsv" else ","
+            if ext == ".tsv":
+                delim = "\t"
+            else:
+                sample_head = fp.read_text(encoding="utf-8-sig", errors="replace")[:4096]
+                first_line = sample_head.splitlines()[0] if sample_head else ""
+                counts = {d: first_line.count(d) for d in (",", ";", "\t")}
+                delim = max(counts, key=counts.get) if max(counts.values()) > 0 else ","
             with fp.open("r", encoding="utf-8-sig", newline="") as f:
                 reader = csv.DictReader(f, delimiter=delim)
-                tables[fp.stem] = [dict(r) for r in reader]
+                tables[fp.stem] = [dict(r) for r in reader if any(v is not None and str(v).strip() != "" for v in r.values())]
         elif ext == ".json":
             data = json.loads(fp.read_text(encoding="utf-8"))
             if isinstance(data, list):
@@ -140,6 +146,12 @@ def render_audit_certificate_html(
             f"<td>{len(tr['real_correlations'])} pairs</td></tr>"
         )
 
+    warn_items = s.get("warnings", [])
+    warn_html = ""
+    if warn_items:
+        li = "".join(f"<li>{html.escape(str(w))}</li>" for w in warn_items[:20])
+        warn_html = f'<div style="margin-top:14px;padding:12px 16px;border-radius:10px;border:1px solid #f59e0b55;background:#f59e0b14;font-size:12px;color:#fde68a;"><strong>Review &amp; Privacy Warnings</strong><ul style="margin:6px 0 0;padding-left:18px;">{li}</ul></div>'
+
     return f"""<!doctype html>
 <html lang="en">
 <head>
@@ -180,8 +192,9 @@ def render_audit_certificate_html(
     <tbody>{''.join(rows_html)}</tbody>
   </table>
   <p style="font-size:12px;color:#94a3b8;margin-top:16px;">
-    Correlation Preservation: <strong>{s['correlation_preservation_pct']:.1f}%</strong> · Median Nearest-Neighbor DCR: <strong>{s['median_dcr']:.4f}</strong> · Total Synthetic Rows: <strong>{s['total_synth_rows']}</strong>
+    Correlation Preservation: <strong>{s['correlation_preservation_pct']:.1f}%</strong> · Suspected Entity Reuse: <strong>{s.get('suspected_entity_reuse_pct', 0.0):.2f}%</strong> · Median Nearest-Neighbor DCR: <strong>{s['median_dcr']:.4f}</strong> · Total Synthetic Rows: <strong>{s['total_synth_rows']}</strong>
   </p>
+  {warn_html}
   <div class="fp">
     Source SHA-256: {html.escape(real_sha256)}<br/>
     Synthetic Twin SHA-256: {html.escape(synth_sha256)}
