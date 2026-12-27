@@ -15,7 +15,7 @@
 
 ![LocalTwin Live Demo — Privacy & Fidelity Audit, PII Radar, Real vs Synthetic, Healthcare HIPAA](assets/demo.gif)
 
-| Privacy & Fidelity Audit (99.5% Correlation Preservation) | PII Radar & Schema Map (Auto PK/FK + Disjoint Fake PII) |
+| Demo Correlation Preservation (96.8%–98.2% on unseen hold-out) | PII Radar & Schema Map (Auto PK/FK + Disjoint Fake Tokens) |
 | :---: | :---: |
 | ![LocalTwin Audit Dashboard](assets/hero-demo.png) | ![LocalTwin PII Radar](assets/pii-radar.png) |
 
@@ -26,10 +26,10 @@
 Enterprise synthetic data tools (Tonic.ai, Gretel.ai, MOSTLY AI) cost **$15k–$50k+/year** or require heavy PyTorch/GPU clusters and complex Docker deployments just to seed staging databases safely for GDPR/HIPAA compliance.
 
 **LocalTwin runs instantly anywhere — inside a single browser tab or pure Python 3.10+ stdlib:**
-- **PII Radar (8 sensitive types + dates/IDs):** Auto-detects `email`, `phone`, `iban`, `credit_card`, `ssn_dni`, `ipv4`, `full_name`, `address`, `date`, `uuid_id`, `numeric`, `boolean`, and `categorical` — enforcing **0.00% overlap** with real source PII tokens.
+- **Multilingual PII Radar & Embedded-Text Scanner:** Detects EN/ES/FR/DE/PT/IT headers (`email`, `nombre`, `prenom`, `observaciones`, `phone`, `iban`, `credit_card`, `ssn_dni`, `ipv4`, `address`, `date`, `uuid_id`) plus embedded PII inside free text and unknown high-cardinality strings — synthesizing disjoint fake tokens (heuristic; review the schema map before sharing).
 - **Rank Gaussian Copula Synthesizer:** Preserves real cross-column Pearson correlations (e.g., `seats ↔ annual_spend_eur`: `0.94 → 0.95`, `annual_spend_eur ↔ churn_risk_score`: `-0.93 → -0.93`), null rates, skewness, and integer rounding via Acklam's inverse normal CDF + Cholesky decomposition + empirical quantile interpolation.
 - **Multi-Table FK Integrity (100%):** Automatically discovers `*_id` primary/foreign key hierarchies and synthesizes parent tables before children in topological order — zero orphan keys.
-- **Mathematical Privacy & Fidelity Certificate:** Computes **Exact-Row Leakage %**, **Real PII Token Leakage %**, **Median Nearest-Neighbor DCR**, **KS/TVD Statistical Fidelity %**, **Correlation Preservation %**, and **FK Integrity %** — exported as a self-contained `.html` report with SHA-256 dataset fingerprints.
+- **Heuristic Privacy & Fidelity Audit Certificate:** Computes **Exact-Row Leakage %**, **Full-Cell & Embedded PII Token Leakage %**, **Verbatim Text Reuse %**, **Median Nearest-Neighbor DCR**, **Exact Tied-Value KS/TVD Statistical Fidelity %**, **Correlation Preservation %**, and **FK Integrity %** — exported as a self-contained `.html` report with SHA-256 dataset fingerprints.
 - **MIT-clean Browser `.xlsx` Parser:** Uses `fflate` + native `DOMParser` (zero SheetJS license risk, zero CDN calls).
 
 ---
@@ -40,9 +40,9 @@ Reproduce with `python python/scripts/benchmark_unseen.py`:
 
 | Unseen Domain | Rows (Real) | Throughput | Exact Leak | PII Leak | Fidelity (KS/TVD) | Corr. Preserv. | FK Integrity |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| E-Commerce (2 tables) | 5,000 | **101,214 rows/s** | **0.00%** | **0.00%** | **95.9%** | **97.8%** | **100.0%** |
-| Banking (2 tables) | 5,000 | **91,074 rows/s** | **0.00%** | **0.00%** | **98.0%** | **98.2%** | **100.0%** |
-| Clinical Trials (2 tables) | 2,000 | **92,311 rows/s** | **0.00%** | **0.00%** | **97.0%** | **96.8%** | **100.0%** |
+| E-Commerce (2 tables) | 5,000 | **69,236 rows/s** | **0.00%** | **0.00%** | **98.1%** | **97.8%** | **100.0%** |
+| Banking (2 tables) | 5,000 | **63,477 rows/s** | **0.00%** | **0.00%** | **98.0%** | **98.2%** | **100.0%** |
+| Clinical Trials (2 tables) | 2,000 | **77,703 rows/s** | **0.00%** | **0.00%** | **97.3%** | **96.8%** | **100.0%** |
 
 ---
 
@@ -56,7 +56,7 @@ Reproduce with `python python/scripts/benchmark_unseen.py`:
 | **Rank Gaussian Copula Correlations** | ✅ 96.8–98.2% | ✅ | ✅ |
 | **Built-In HTML Privacy Audit Cert** | ✅ SHA-256 + KPIs | ✅ Paid | ⚠️ Separate package |
 | **CSV/Excel Formula Injection Guard** | ✅ Escaped | ⚠️ Varies | ❌ Manual |
-| **License & Cost** | **Free (Apache-2.0)** | $$$$ Enterprise | BSL / Apache mix |
+| **License & Cost** | **Free (Apache-2.0)** | $$$$ Enterprise | BSL 1.1 |
 
 ---
 
