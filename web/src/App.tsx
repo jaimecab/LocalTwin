@@ -27,6 +27,8 @@ type TabMode = 'audit' | 'pii' | 'preview' | 'cli';
 
 const STRATEGY_LABELS: Record<SynthStrategy, string> = {
   synthetic_pii: 'Synthetic PII (disjoint)',
+  redact_free_text: 'Redact Free Text',
+  synthetic_token: 'Disjoint Token',
   gaussian_copula: 'Gaussian Copula',
   empirical_category: 'Empirical Category',
   empirical_date: 'Empirical Date',
@@ -153,7 +155,7 @@ export const App: React.FC = () => {
             </div>
             <div className="leading-none">
               <div className="font-semibold text-sm text-white tracking-tight">LocalTwin</div>
-              <div className="text-[10px] text-slate-400 font-medium">v0.1 · APACHE-2.0</div>
+              <div className="text-[10px] text-slate-400 font-medium">v0.2 · APACHE-2.0</div>
             </div>
           </div>
 
@@ -368,7 +370,7 @@ export const App: React.FC = () => {
                     <ShieldCheck className="w-3.5 h-3.5" />
                   </div>
                   <div className="text-2xl font-mono font-bold text-emerald-300 mt-1">{s.pii_token_leakage_pct.toFixed(2)}%</div>
-                  <div className="text-[10px] text-slate-400 mt-0.5">Disjoint fake tokens enforced</div>
+                  <div className="text-[10px] text-slate-400 mt-0.5">Text reuse: {s.verbatim_text_reuse_pct.toFixed(2)}% · Not formal DP</div>
                 </div>
                 <div className="rounded-xl border border-cyan-500/30 bg-cyan-950/15 p-3.5">
                   <div className="text-[10px] uppercase tracking-wider text-cyan-300 font-semibold">Statistical Fidelity</div>

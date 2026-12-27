@@ -5,7 +5,7 @@ from .copula import synthesize_tables
 from .exporter import render_audit_certificate_html
 from .pii import detect_schema_and_relationships
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "__version__",

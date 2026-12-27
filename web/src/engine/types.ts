@@ -10,6 +10,9 @@ export type DetectedType =
   | 'ipv4'
   | 'full_name'
   | 'address'
+  | 'free_text_pii'
+  | 'free_text'
+  | 'high_cardinality_text'
   | 'uuid_id'
   | 'date'
   | 'numeric'
@@ -18,6 +21,8 @@ export type DetectedType =
 
 export type SynthStrategy =
   | 'synthetic_pii'
+  | 'redact_free_text'
+  | 'synthetic_token'
   | 'gaussian_copula'
   | 'empirical_category'
   | 'empirical_date'
@@ -30,6 +35,9 @@ export interface ColumnProfile {
   name: string;
   detected_type: DetectedType;
   is_pii: boolean;
+  is_sensitive_text?: boolean;
+  contains_embedded_pii?: boolean;
+  quasi_identifier?: boolean;
   confidence: number;
   null_rate: number;
   distinct_count: number;
@@ -69,6 +77,7 @@ export interface TableAuditReport {
   synth_rows: number;
   exact_row_leaks: number;
   pii_token_leaks: number;
+  verbatim_text_reuses: number;
   column_fidelity: Record<string, number>;
   numeric_columns: string[];
   real_correlations: Record<string, number>;
@@ -79,13 +88,16 @@ export interface AuditReport {
   summary: {
     exact_row_leakage_pct: number;
     pii_token_leakage_pct: number;
+    verbatim_text_reuse_pct: number;
     statistical_fidelity_pct: number;
     correlation_preservation_pct: number;
     fk_integrity_pct: number;
     median_dcr: number;
     total_synth_rows: number;
+    quasi_identifier_columns: string[];
     pass_privacy: boolean;
     pass_integrity: boolean;
+    formal_dp: boolean;
   };
   tables: Record<string, TableAuditReport>;
 }

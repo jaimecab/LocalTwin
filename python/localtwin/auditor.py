@@ -1,4 +1,10 @@
-"""Mathematical privacy & statistical fidelity audit engine (zero external deps)."""
+"""Independent heuristic privacy & statistical fidelity audit engine (zero external deps).
+
+NOTE: This is NOT formal (epsilon, delta)-differential privacy. It performs heuristic
+detection of exact-row overlap, full-cell and embedded PII token reuse, verbatim
+high-cardinality/free-text reuse, KS/TVD statistical fidelity, Pearson correlation
+preservation, median DCR, and multi-table FK integrity.
+"""
 
 from __future__ import annotations
 
@@ -8,10 +14,11 @@ import math
 from typing import Any
 
 from .copula import _pearson
-from .pii import detect_schema_and_relationships
+from .pii import detect_schema_and_relationships, extract_embedded_pii_tokens
 
 
 def _ks_statistic(a: list[float], b: list[float]) -> float:
+    """Exact two-sample Kolmogorov-Smirnov statistic with proper tied-value handling."""
     if not a or not b:
         return 0.0
     sa = sorted(a)
@@ -19,10 +26,16 @@ def _ks_statistic(a: list[float], b: list[float]) -> float:
     na, nb = len(sa), len(sb)
     ia = ib = 0
     max_d = 0.0
-    while ia < na and ib < nb:
-        if sa[ia] <= sb[ib]:
-            ia += 1
+    while ia < na or ib < nb:
+        if ia < na and (ib >= nb or sa[ia] < sb[ib]):
+            x = sa[ia]
+        elif ib < nb and (ia >= na or sb[ib] < sa[ia]):
+            x = sb[ib]
         else:
+            x = sa[ia]
+        while ia < na and sa[ia] <= x:
+            ia += 1
+        while ib < nb and sb[ib] <= x:
             ib += 1
         d = abs(ia / na - ib / nb)
         if d > max_d:
@@ -72,14 +85,26 @@ def audit_tables(
     synth_tables: dict[str, list[dict[str, Any]]],
     schema_info: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Compute exact-row leakage, PII token leakage, DCR, KS/TVD fidelity, correlation preservation, and FK integrity."""
+    """Independently audit real vs synthetic tables for row/PII/free-text reuse and fidelity."""
     info = schema_info or detect_schema_and_relationships(real_tables)
     t_schemas = info["tables"]
 
+    # Build global set of ALL embedded PII tokens present anywhere in real_tables
+    global_real_embedded_pii: set[str] = set()
+    for _tn, r_rows in real_tables.items():
+        for r in r_rows:
+            for val in r.values():
+                if val is not None:
+                    for tok in extract_embedded_pii_tokens(str(val)):
+                        global_real_embedded_pii.add(tok)
+
     total_synth_rows = 0
     exact_row_leaks = 0
-    total_pii_tokens = 0
+    total_pii_checks = 0
     pii_token_leaks = 0
+    total_sensitive_text_cells = 0
+    verbatim_text_reuses = 0
+    quasi_id_cols: list[str] = []
     fidelity_scores: list[float] = []
     corr_errors: list[float] = []
     dcr_medians: list[float] = []
@@ -89,41 +114,87 @@ def audit_tables(
         synth_rows = synth_tables.get(tname, [])
         if not real_rows or not synth_rows:
             continue
-        cols = [c["name"] for c in t_schemas[tname]["columns"]]
+        t_cols = t_schemas[tname]["columns"]
+        cols = [c["name"] for c in t_cols if c.get("strategy") != "drop"]
         total_synth_rows += len(synth_rows)
+
+        for cp in t_cols:
+            if cp.get("quasi_identifier"):
+                quasi_id_cols.append(f"{tname}.{cp['name']}")
 
         # 1) Exact row leakage
         real_sigs = {_row_signature(r, cols) for r in real_rows}
         row_leaks = sum(1 for r in synth_rows if _row_signature(r, cols) in real_sigs)
         exact_row_leaks += row_leaks
 
-        # 2) PII token leakage
-        t_pii_total = 0
+        # 2) Full-cell PII token leakage + independent cross-column embedded-PII scan
         t_pii_leaks = 0
-        for cp in t_schemas[tname]["columns"]:
-            if not cp["is_pii"]:
+        t_verbatim_reuses = 0
+        for cp in t_cols:
+            if cp.get("strategy") == "drop":
                 continue
             cn = cp["name"]
-            real_toks = {
-                str(r.get(cn)).strip().lower()
-                for r in real_rows
-                if r.get(cn) is not None and str(r.get(cn)).strip() != ""
-            }
-            synth_toks = [
-                str(r.get(cn)).strip().lower()
-                for r in synth_rows
-                if r.get(cn) is not None and str(r.get(cn)).strip() != ""
-            ]
-            t_pii_total += len(synth_toks)
-            t_pii_leaks += sum(1 for tok in synth_toks if tok in real_toks)
-        total_pii_tokens += t_pii_total
-        pii_token_leaks += t_pii_leaks
+            if cp.get("is_pii"):
+                real_toks = {
+                    str(r.get(cn)).strip().lower()
+                    for r in real_rows
+                    if r.get(cn) is not None and str(r.get(cn)).strip() != ""
+                }
+                synth_toks = [
+                    str(r.get(cn)).strip().lower()
+                    for r in synth_rows
+                    if r.get(cn) is not None and str(r.get(cn)).strip() != ""
+                ]
+                total_pii_checks += len(synth_toks)
+                leaks = sum(1 for tok in synth_toks if tok in real_toks)
+                t_pii_leaks += leaks
+                pii_token_leaks += leaks
 
-        # 3) Statistical fidelity (KS for numeric, TVD for categorical)
+            # Independent check for verbatim reuse on ANY high-cardinality/free-text/sensitive string column
+            if cp.get("detected_type") in {"numeric", "boolean", "date", "uuid_id"} or cp.get("strategy") in {"keep_fk", "synthetic_id"}:
+                continue
+            r_vals = [str(r.get(cn)).strip() for r in real_rows if r.get(cn) is not None and str(r.get(cn)).strip() != ""]
+            if not r_vals:
+                continue
+            r_set = {v.lower() for v in r_vals}
+            r_avg_len = sum(len(v) for v in r_vals) / len(r_vals)
+            r_dist_ratio = len(r_set) / len(r_vals)
+            is_high_risk_text = (
+                cp.get("is_pii")
+                or cp.get("is_sensitive_text")
+                or r_avg_len >= 28.0
+                or (len(r_set) > 12 and r_dist_ratio >= 0.35)
+            )
+            if is_high_risk_text:
+                s_vals = [
+                    str(r.get(cn)).strip().lower()
+                    for r in synth_rows
+                    if r.get(cn) is not None and str(r.get(cn)).strip() != ""
+                ]
+                total_sensitive_text_cells += len(s_vals)
+                reuses = sum(1 for sv in s_vals if sv in r_set)
+                t_verbatim_reuses += reuses
+                verbatim_text_reuses += reuses
+
+        # Independent scan of ALL synthetic cells for leaked embedded PII tokens from ANY real column
+        for r in synth_rows:
+            for c in cols:
+                val = r.get(c)
+                if val is None:
+                    continue
+                found = extract_embedded_pii_tokens(str(val))
+                if found:
+                    total_pii_checks += len(found)
+                    for tok in found:
+                        if tok in global_real_embedded_pii:
+                            t_pii_leaks += 1
+                            pii_token_leaks += 1
+
+        # 3) Statistical fidelity (KS for numeric, TVD for true low-cardinality categorical/boolean)
         col_fidelity: dict[str, float] = {}
         num_cols = []
-        for cp in t_schemas[tname]["columns"]:
-            if cp.get("strategy") in {"keep_fk", "synthetic_id", "drop", "hash"}:
+        for cp in t_cols:
+            if cp.get("strategy") in {"keep_fk", "synthetic_id", "drop", "hash", "redact_free_text", "synthetic_token"}:
                 continue
             cn = cp["name"]
             if cp["detected_type"] == "numeric":
@@ -194,6 +265,7 @@ def audit_tables(
             "synth_rows": len(synth_rows),
             "exact_row_leaks": row_leaks,
             "pii_token_leaks": t_pii_leaks,
+            "verbatim_text_reuses": t_verbatim_reuses,
             "column_fidelity": col_fidelity,
             "real_correlations": real_corr,
             "synth_correlations": synth_corr,
@@ -212,7 +284,8 @@ def audit_tables(
                 fk_valid += 1
 
     exact_leak_pct = round(100.0 * exact_row_leaks / max(total_synth_rows, 1), 3)
-    pii_leak_pct = round(100.0 * pii_token_leaks / max(total_pii_tokens, 1), 3) if total_pii_tokens else 0.0
+    pii_leak_pct = round(100.0 * pii_token_leaks / max(total_pii_checks, 1), 3) if total_pii_checks else 0.0
+    verbatim_reuse_pct = round(100.0 * verbatim_text_reuses / max(total_sensitive_text_cells, 1), 3) if total_sensitive_text_cells else 0.0
     stat_fidelity_pct = round(sum(fidelity_scores) / max(len(fidelity_scores), 1), 2) if fidelity_scores else 100.0
     corr_pres_pct = round((1.0 - (sum(corr_errors) / max(len(corr_errors), 1))) * 100.0, 2) if corr_errors else 100.0
     fk_integrity_pct = round(100.0 * fk_valid / max(fk_total, 1), 2) if fk_total else 100.0
@@ -222,13 +295,16 @@ def audit_tables(
         "summary": {
             "exact_row_leakage_pct": exact_leak_pct,
             "pii_token_leakage_pct": pii_leak_pct,
+            "verbatim_text_reuse_pct": verbatim_reuse_pct,
             "statistical_fidelity_pct": stat_fidelity_pct,
             "correlation_preservation_pct": corr_pres_pct,
             "fk_integrity_pct": fk_integrity_pct,
             "median_dcr": dcr_med,
             "total_synth_rows": total_synth_rows,
-            "pass_privacy": exact_leak_pct == 0.0 and pii_leak_pct == 0.0,
+            "quasi_identifier_columns": sorted(set(quasi_id_cols)),
+            "pass_privacy": exact_leak_pct == 0.0 and pii_leak_pct == 0.0 and verbatim_reuse_pct == 0.0,
             "pass_integrity": fk_integrity_pct == 100.0,
+            "formal_dp": False,
         },
         "tables": table_reports,
     }

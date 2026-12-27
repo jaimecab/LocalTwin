@@ -112,7 +112,7 @@ def test_sqlite_roundtrip_and_cli(tmp_path):
     assert (out_dir / "customers.csv").exists()
     assert (out_dir / "invoices.csv").exists()
     html = cert.read_text(encoding="utf-8")
-    assert "PASS — ZERO LEAKAGE VERIFIED" in html
+    assert "HEURISTIC AUDIT PASSED — 0 OBSERVED REUSE (NOT FORMAL DP)" in html
 
     loaded = load_tables_from_path(out_dir)
     assert len(loaded["customers"]) == 150
@@ -121,3 +121,95 @@ def test_sqlite_roundtrip_and_cli(tmp_path):
     # Ensure HTML certificate renders safely even standalone
     cert2 = render_audit_certificate_html(audit_tables(real, loaded))
     assert "LocalTwin Privacy" in cert2
+
+
+def test_codex_regression_spanish_pii_embedded_notes_and_ks():
+    """Regression test reproducing Codex audit findings (id, nombre, email, observaciones w/ emails)."""
+    from localtwin.auditor import _ks_statistic
+    from localtwin.pii import extract_embedded_pii_tokens
+
+    # 1) Exact KS statistic with tied values
+    assert _ks_statistic([1, 1, 1], [1, 1, 1]) == 0.0
+    assert _ks_statistic([5, 5, 10, 10], [5, 5, 10, 10]) == 0.0
+    assert _ks_statistic([1, 1, 1], [2, 2, 2]) == 1.0
+
+    # 2) Codex exact 100-row Spanish fixture with emails embedded in free-text observaciones
+    rows = [
+        {
+            "id": i,
+            "nombre": f"Carlos Perez {i}",
+            "email": f"carlos{i}@empresa.es",
+            "observaciones": f"Contactar a carlos{i}@empresa.es urgente #{i}",
+        }
+        for i in range(1, 101)
+    ]
+    real = {"clientes": rows}
+    synth, info = synthesize_tables(real, scale=1.0, seed=42)
+    audit = audit_tables(real, synth, schema_info=info)
+    s = audit["summary"]
+
+    real_names = {r["nombre"] for r in rows}
+    real_obs = {r["observaciones"] for r in rows}
+    real_emails = {r["email"].lower() for r in rows}
+
+    assert sum(1 for r in synth["clientes"] if r["nombre"] in real_names) == 0
+    assert sum(1 for r in synth["clientes"] if r["observaciones"] in real_obs) == 0
+    for r in synth["clientes"]:
+        found = extract_embedded_pii_tokens(str(r["observaciones"]))
+        assert not (set(found) & real_emails), f"Embedded email leaked: {r['observaciones']}"
+
+    assert s["exact_row_leakage_pct"] == 0.0
+    assert s["pii_token_leakage_pct"] == 0.0
+    assert s["verbatim_text_reuse_pct"] == 0.0
+    assert s["pass_privacy"] is True
+    assert s["formal_dp"] is False
+
+    # 3) Independent auditor MUST catch a deliberately leaky dataset!
+    leaky_synth = {
+        "clientes": [
+            {
+                "id": f"SYN-{i}",
+                "nombre": rows[i]["nombre"],
+                "email": f"fake{i}@example.invalid",
+                "observaciones": rows[i]["observaciones"],
+            }
+            for i in range(100)
+        ]
+    }
+    leaky_audit = audit_tables(real, leaky_synth)
+    ls = leaky_audit["summary"]
+    assert ls["pii_token_leakage_pct"] > 0.0
+    assert ls["verbatim_text_reuse_pct"] > 0.0
+    assert ls["pass_privacy"] is False
+
+
+def test_multilingual_unknown_columns_and_quasi_ids():
+    """Verify FR/DE headers, unknown high-cardinality text, and quasi-identifier flagging."""
+    rows = [
+        {
+            "id": i,
+            "prenom": f"Jean Luc {i}",
+            "courriel": f"jean{i}@maison.fr",
+            "bemerkungen": f"Privat notiz fuer kunde {i} am montag",
+            "campo_x": f"OpaqueSecretToken_{i}_XYZ",
+            "fecha_nacimiento": f"198{i % 10}-0{(i % 9) + 1}-15",
+            "codigo_postal": f"280{i:02d}",
+        }
+        for i in range(1, 51)
+    ]
+    real = {"eu_records": rows}
+    synth, info = synthesize_tables(real, scale=1.0, seed=99)
+    cols = {c["name"]: c for c in info["tables"]["eu_records"]["columns"]}
+
+    assert cols["prenom"]["is_pii"] is True
+    assert cols["courriel"]["detected_type"] == "email"
+    assert cols["bemerkungen"]["strategy"] == "redact_free_text"
+    assert cols["campo_x"]["strategy"] in {"synthetic_token", "redact_free_text"}
+    assert cols["fecha_nacimiento"]["quasi_identifier"] is True
+    assert cols["codigo_postal"]["quasi_identifier"] is True
+
+    audit = audit_tables(real, synth, schema_info=info)
+    assert audit["summary"]["verbatim_text_reuse_pct"] == 0.0
+    assert audit["summary"]["pass_privacy"] is True
+    assert "eu_records.fecha_nacimiento" in audit["summary"]["quasi_identifier_columns"]
+    assert "eu_records.codigo_postal" in audit["summary"]["quasi_identifier_columns"]

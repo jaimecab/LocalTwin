@@ -1,14 +1,14 @@
 # LocalTwin
 
 > **Open-source, 100% client-side alternative to Tonic.ai & Gretel.ai.**
-> Drop `.csv`, `.tsv`, `.json`, or `.xlsx` production exports in your browser (or run the **zero-dependency Python CLI** in CI/CD) → auto-detect **PII & multi-table PK/FK relationships** → synthesize a statistically faithful **Rank Gaussian Copula** digital twin → download a **SHA-256 Privacy & Fidelity Audit Certificate**. **Zero uploads. Zero external dependencies. Apache-2.0.**
+> Drop `.csv`, `.tsv`, `.json`, or `.xlsx` production exports in your browser (or run the **zero-dependency Python CLI** in CI/CD) → auto-detect **multilingual PII, embedded free-text PII, & multi-table PK/FK relationships** → synthesize a statistically faithful **Rank Gaussian Copula** digital twin → download a **heuristic SHA-256 Privacy & Fidelity Audit Certificate**. **Zero uploads. Zero external dependencies. Apache-2.0. Not formal `(ε, δ)`-DP.**
 
 ## ⚡ Try Live in Your Browser (Zero Install — Works Offline)
 
 👉 **[Launch LocalTwin Live Demo → https://jaimecab.github.io/LocalTwin/](https://jaimecab.github.io/LocalTwin/)**
 
 ![License](https://img.shields.io/badge/license-Apache--2.0-blue)
-![Release](https://img.shields.io/badge/release-v0.1.0-emerald)
+![Release](https://img.shields.io/badge/release-v0.2.0-emerald)
 ![Dependencies](https://img.shields.io/badge/python%20deps-0%20(stdlib%20only)-cyan)
 ![Privacy](https://img.shields.io/badge/network%20calls-0%20(100%25%20client--side)-10b981)
 ![Throughput](https://img.shields.io/badge/speed-90k%E2%80%93101k%20rows%2Fs-amber)
@@ -87,10 +87,16 @@ cd web && npm install && npm run build   # outputs to ../docs for GitHub Pages
 
 ---
 
-## Honest Limitations
+## Honest Limitations & `v0.2.0` Security Changelog
 
-- **Not formal ε-differential privacy (DP):** LocalTwin guarantees `0.00%` exact-row overlap and `0.00%` real PII token reuse, plus reports median DCR, KS/TVD, and Pearson correlation drift — for regulated adversarial threat models requiring formal `(ε, δ)`-DP guarantees, add calibrated noise mechanisms or consult your DPO.
-- **Univariate/Gaussian copula scope:** Excels at monotonic continuous relationships and empirical marginals across relational tables; does not learn complex free-text semantics or temporal state machines (use LLMs/rule scripts for those).
+### Critical `v0.2.0` Fixes (found by independent audit)
+1. **Multilingual & Unknown Column Verbatim Reuse Fixed:** Earlier `v0.1.0` fell back to copying non-English headers (`nombre`, `observaciones`, `prenom`, `bemerkungen`) and embedded emails verbatim via `empirical_category`. `v0.2.0` adds EN/ES/FR/DE/PT/IT header hints, an unanchored embedded-PII scanner across all string cells, structural free-text/high-cardinality guards (`redact_free_text`, `synthetic_token`), and an independent cross-column auditor (`verbatim_text_reuse_pct`).
+2. **Exact Tied-Value KS Statistic Fixed:** `_ks_statistic([1,1,1], [1,1,1])` previously returned `1.0` due to advancing one pointer per tie; `v0.2.0` advances both pointers past tied values (`0.0`).
+3. **Removed Unwarranted Guarantee Language:** Certificates and UI now report **`HEURISTIC AUDIT PASSED — 0 OBSERVED REUSE (NOT FORMAL DP)`**.
+
+### Limitations
+- **Not formal `ε`-differential privacy (DP):** LocalTwin runs heuristic checks for exact-row overlap, full-cell and embedded PII token reuse, verbatim high-cardinality/free-text reuse, median DCR, KS/TVD, and Pearson correlation drift. Always review the **PII Radar & Schema** tab manually before sharing — heuristic regexes can miss domain-specific secrets, uncommon names, indirect linkage via quasi-identifiers (`dob`, `postal_code`, `age`, `gender`), or custom ID formats.
+- **Univariate/Gaussian copula scope:** Excels at monotonic continuous relationships and empirical marginals across relational tables; does not learn complex free-text semantics or temporal state machines.
 
 ## License
 

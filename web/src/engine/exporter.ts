@@ -173,7 +173,7 @@ export async function downloadAuditCertificate(real: TablesMap, synth: TablesMap
 table{width:100%;border-collapse:collapse;margin-top:16px;font-size:13px}
 th,td{padding:10px 12px;border-bottom:1px solid #1e293b;text-align:left}th{color:#94a3b8;font-size:11px;text-transform:uppercase}
 code{color:#67e8f9}.fp{font-size:11px;color:#64748b;margin-top:20px;font-family:monospace;word-break:break-all}</style></head>
-<body><div class="card"><span class="badge">${pass ? 'PASS — ZERO LEAKAGE VERIFIED' : 'REVIEW REQUIRED'}</span>
+<body><div class="card"><span class="badge">${pass ? 'HEURISTIC AUDIT PASSED — 0 OBSERVED REUSE (NOT FORMAL DP)' : 'REVIEW REQUIRED — OBSERVED REUSE DETECTED'}</span>
 <h1>LocalTwin Privacy &amp; Fidelity Audit Certificate</h1>
 <div style="color:#94a3b8;font-size:12px;margin-bottom:18px">Generated ${new Date().toISOString()} · Client-Side Rank Gaussian Copula · Seed ${seed}</div>
 <div class="grid">

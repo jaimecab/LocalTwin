@@ -123,7 +123,11 @@ def render_audit_certificate_html(
 ) -> str:
     s = audit["summary"]
     ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-    status_badge = "PASS — ZERO LEAKAGE VERIFIED" if s["pass_privacy"] else "WARNING — LEAKAGE DETECTED"
+    status_badge = (
+        "HEURISTIC AUDIT PASSED — 0 OBSERVED REUSE (NOT FORMAL DP)"
+        if s["pass_privacy"]
+        else "WARNING — OBSERVED REUSE OR LEAKAGE DETECTED"
+    )
     status_color = "#10b981" if s["pass_privacy"] else "#ef4444"
 
     rows_html = []

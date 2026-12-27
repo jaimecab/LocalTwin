@@ -236,7 +236,13 @@ function synthesizeSingleTable(
 
   const forbidden = new Map<string, Set<string>>();
   for (const cp of colProfiles) {
-    if (cp.is_pii) {
+    if (
+      cp.is_pii ||
+      cp.is_sensitive_text ||
+      cp.strategy === 'synthetic_pii' ||
+      cp.strategy === 'redact_free_text' ||
+      cp.strategy === 'synthetic_token'
+    ) {
       forbidden.set(
         cp.name,
         new Set(rows.map((r) => String(r[cp.name] ?? '').trim().toLowerCase()).filter(Boolean))
@@ -287,6 +293,35 @@ function synthesizeSingleTable(
         out[cn] = copulaValues.get(cn)![idx];
       } else if (cp.strategy === 'synthetic_pii') {
         out[cn] = rng.rand() < cp.null_rate ? null : genFakePii(cp.detected_type, idx + 1, rng, forbidden.get(cn)!, prefix);
+      } else if (cp.strategy === 'redact_free_text') {
+        if (rng.rand() < cp.null_rate) {
+          out[cn] = null;
+        } else {
+          const src = String(rows[idx % rows.length][cn] ?? '');
+          const wc = Math.max(3, Math.min(20, src.split(/\s+/).filter(Boolean).length || 5));
+          const forb = forbidden.get(cn) ?? new Set<string>();
+          let cand = `Synthetic note #${String(idx + 1).padStart(5, '0')} (redacted text, ${wc} tokens)`;
+          let bump = 0;
+          while (forb.has(cand.toLowerCase()) && bump < 50) {
+            bump++;
+            cand = `Synthetic note #${String(idx + 1).padStart(5, '0')}-${bump} (redacted text, ${wc} tokens)`;
+          }
+          out[cn] = cand;
+        }
+      } else if (cp.strategy === 'synthetic_token') {
+        if (rng.rand() < cp.null_rate) {
+          out[cn] = null;
+        } else {
+          const tag = cn.toUpperCase().replace(/[^A-Z]/g, '').slice(0, 4) || 'COL';
+          const forb = forbidden.get(cn) ?? new Set<string>();
+          let cand = `TOK-${tag}-${String(idx + 1).padStart(5, '0')}`;
+          let bump = 0;
+          while (forb.has(cand.toLowerCase()) && bump < 50) {
+            bump++;
+            cand = `TOK-${tag}-${String(idx + 1).padStart(5, '0')}-${bump}`;
+          }
+          out[cn] = cand;
+        }
       } else if (cp.strategy === 'synthetic_id') {
         out[cn] = `${prefix}-ID-${String(idx + 1).padStart(5, '0')}`;
       } else if (cp.strategy === 'hash') {

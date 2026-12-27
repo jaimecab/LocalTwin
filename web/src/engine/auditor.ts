@@ -1,16 +1,27 @@
 import type { AuditReport, SchemaInfo, TableAuditReport, TablesMap } from './types';
 import { pearson } from './copula';
-import { detectSchemaAndRelationships } from './piiDetector';
+import { detectSchemaAndRelationships, extractEmbeddedPiiTokens } from './piiDetector';
 
-function ksStatistic(a: number[], b: number[]): number {
+/** Exact two-sample Kolmogorov-Smirnov statistic with proper tied-value handling. */
+export function ksStatistic(a: number[], b: number[]): number {
   if (!a.length || !b.length) return 0;
   const sa = [...a].sort((x, y) => x - y);
   const sb = [...b].sort((x, y) => x - y);
+  const na = sa.length;
+  const nb = sb.length;
   let ia = 0, ib = 0, maxD = 0;
-  while (ia < sa.length && ib < sb.length) {
-    if (sa[ia] <= sb[ib]) ia++;
-    else ib++;
-    const d = Math.abs(ia / sa.length - ib / sb.length);
+  while (ia < na || ib < nb) {
+    let x: number;
+    if (ia < na && (ib >= nb || sa[ia] < sb[ib])) {
+      x = sa[ia];
+    } else if (ib < nb && (ia >= na || sb[ib] < sa[ia])) {
+      x = sb[ib];
+    } else {
+      x = sa[ia];
+    }
+    while (ia < na && sa[ia] <= x) ia++;
+    while (ib < nb && sb[ib] <= x) ib++;
+    const d = Math.abs(ia / na - ib / nb);
     if (d > maxD) maxD = d;
   }
   return maxD;
@@ -57,10 +68,28 @@ export function auditTables(
   schemaInfo?: SchemaInfo
 ): AuditReport {
   const info = schemaInfo ?? detectSchemaAndRelationships(realTables);
+
+  // Global set of ALL embedded PII tokens present anywhere in real tables
+  const globalRealEmbeddedPii = new Set<string>();
+  for (const rRows of Object.values(realTables)) {
+    for (const r of rRows) {
+      for (const val of Object.values(r)) {
+        if (val !== null && val !== undefined) {
+          for (const tok of extractEmbeddedPiiTokens(String(val))) {
+            globalRealEmbeddedPii.add(tok);
+          }
+        }
+      }
+    }
+  }
+
   let totalSynthRows = 0;
   let exactRowLeaks = 0;
-  let totalPiiTokens = 0;
+  let totalPiiChecks = 0;
   let piiTokenLeaks = 0;
+  let totalSensitiveTextCells = 0;
+  let verbatimTextReuses = 0;
+  const quasiIdCols = new Set<string>();
   const fidelityScores: number[] = [];
   const corrErrors: number[] = [];
   const dcrMedians: number[] = [];
@@ -69,29 +98,74 @@ export function auditTables(
   for (const [tname, realRows] of Object.entries(realTables)) {
     const synthRows = synthTables[tname] ?? [];
     if (!realRows.length || !synthRows.length) continue;
-    const cols = info.tables[tname].columns.filter((c) => c.strategy !== 'drop').map((c) => c.name);
+    const tCols = info.tables[tname].columns;
+    const cols = tCols.filter((c) => c.strategy !== 'drop').map((c) => c.name);
     totalSynthRows += synthRows.length;
+
+    for (const cp of tCols) {
+      if (cp.quasi_identifier) quasiIdCols.add(`${tname}.${cp.name}`);
+    }
 
     const realSigs = new Set(realRows.map((r) => JSON.stringify(cols.map((c) => String(r[c] ?? '')))));
     const rowLeaks = synthRows.filter((r) => realSigs.has(JSON.stringify(cols.map((c) => String(r[c] ?? ''))))).length;
     exactRowLeaks += rowLeaks;
 
-    let tPiiTotal = 0;
     let tPiiLeaks = 0;
-    for (const cp of info.tables[tname].columns) {
-      if (!cp.is_pii || cp.strategy === 'drop') continue;
-      const realToks = new Set(realRows.map((r) => String(r[cp.name] ?? '').trim().toLowerCase()).filter(Boolean));
-      const synthToks = synthRows.map((r) => String(r[cp.name] ?? '').trim().toLowerCase()).filter(Boolean);
-      tPiiTotal += synthToks.length;
-      tPiiLeaks += synthToks.filter((tok) => realToks.has(tok)).length;
+    let tVerbatimReuses = 0;
+    for (const cp of tCols) {
+      if (cp.strategy === 'drop') continue;
+      if (cp.is_pii) {
+        const realToks = new Set(realRows.map((r) => String(r[cp.name] ?? '').trim().toLowerCase()).filter(Boolean));
+        const synthToks = synthRows.map((r) => String(r[cp.name] ?? '').trim().toLowerCase()).filter(Boolean);
+        totalPiiChecks += synthToks.length;
+        const leaks = synthToks.filter((tok) => realToks.has(tok)).length;
+        tPiiLeaks += leaks;
+        piiTokenLeaks += leaks;
+      }
+
+      if (
+        ['numeric', 'boolean', 'date', 'uuid_id'].includes(cp.detected_type) ||
+        ['keep_fk', 'synthetic_id'].includes(cp.strategy)
+      ) {
+        continue;
+      }
+      const rVals = realRows.map((r) => String(r[cp.name] ?? '').trim()).filter(Boolean);
+      if (!rVals.length) continue;
+      const rSet = new Set(rVals.map((v) => v.toLowerCase()));
+      const rAvgLen = rVals.reduce((a, v) => a + v.length, 0) / rVals.length;
+      const rDistRatio = rSet.size / rVals.length;
+      const isHighRiskText = cp.is_pii || cp.is_sensitive_text || rAvgLen >= 28 || (rSet.size > 12 && rDistRatio >= 0.35);
+      if (isHighRiskText) {
+        const sVals = synthRows.map((r) => String(r[cp.name] ?? '').trim().toLowerCase()).filter(Boolean);
+        totalSensitiveTextCells += sVals.length;
+        const reuses = sVals.filter((sv) => rSet.has(sv)).length;
+        tVerbatimReuses += reuses;
+        verbatimTextReuses += reuses;
+      }
     }
-    totalPiiTokens += tPiiTotal;
-    piiTokenLeaks += tPiiLeaks;
+
+    // Independent cross-column embedded PII token scan on synthetic output
+    for (const r of synthRows) {
+      for (const c of cols) {
+        const val = r[c];
+        if (val === null || val === undefined) continue;
+        const found = extractEmbeddedPiiTokens(String(val));
+        if (found.length) {
+          totalPiiChecks += found.length;
+          for (const tok of found) {
+            if (globalRealEmbeddedPii.has(tok)) {
+              tPiiLeaks++;
+              piiTokenLeaks++;
+            }
+          }
+        }
+      }
+    }
 
     const colFidelity: Record<string, number> = {};
     const numCols: string[] = [];
-    for (const cp of info.tables[tname].columns) {
-      if (cp.strategy === 'drop' || cp.strategy === 'keep_fk' || cp.strategy === 'synthetic_id' || cp.strategy === 'hash') continue;
+    for (const cp of tCols) {
+      if (['drop', 'keep_fk', 'synthetic_id', 'hash', 'redact_free_text', 'synthetic_token'].includes(cp.strategy)) continue;
       const cn = cp.name;
       if (cp.detected_type === 'numeric') {
         const ra = realRows.map((r) => Number(r[cn])).filter(Number.isFinite);
@@ -153,6 +227,7 @@ export function auditTables(
       synth_rows: synthRows.length,
       exact_row_leaks: rowLeaks,
       pii_token_leaks: tPiiLeaks,
+      verbatim_text_reuses: tVerbatimReuses,
       column_fidelity: colFidelity,
       numeric_columns: numCols,
       real_correlations: realCorr,
@@ -170,7 +245,8 @@ export function auditTables(
   }
 
   const exactLeakPct = Math.round((100000 * exactRowLeaks) / Math.max(totalSynthRows, 1)) / 1000;
-  const piiLeakPct = totalPiiTokens ? Math.round((100000 * piiTokenLeaks) / totalPiiTokens) / 1000 : 0;
+  const piiLeakPct = totalPiiChecks ? Math.round((100000 * piiTokenLeaks) / totalPiiChecks) / 1000 : 0;
+  const verbatimReusePct = totalSensitiveTextCells ? Math.round((100000 * verbatimTextReuses) / totalSensitiveTextCells) / 1000 : 0;
   const statFidelityPct = fidelityScores.length ? Math.round((fidelityScores.reduce((a, b) => a + b, 0) / fidelityScores.length) * 100) / 100 : 100;
   const corrPresPct = corrErrors.length ? Math.round((1 - corrErrors.reduce((a, b) => a + b, 0) / corrErrors.length) * 10000) / 100 : 100;
   const fkIntegrityPct = fkTotal ? Math.round((10000 * fkValid) / fkTotal) / 100 : 100;
@@ -180,13 +256,16 @@ export function auditTables(
     summary: {
       exact_row_leakage_pct: exactLeakPct,
       pii_token_leakage_pct: piiLeakPct,
+      verbatim_text_reuse_pct: verbatimReusePct,
       statistical_fidelity_pct: statFidelityPct,
       correlation_preservation_pct: corrPresPct,
       fk_integrity_pct: fkIntegrityPct,
       median_dcr: medianDcrVal,
       total_synth_rows: totalSynthRows,
-      pass_privacy: exactLeakPct === 0 && piiLeakPct === 0,
+      quasi_identifier_columns: [...quasiIdCols].sort(),
+      pass_privacy: exactLeakPct === 0 && piiLeakPct === 0 && verbatimReusePct === 0,
       pass_integrity: fkIntegrityPct === 100,
+      formal_dp: false,
     },
     tables: tableReports,
   };

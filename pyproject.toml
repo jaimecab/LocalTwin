@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "localtwin"
-version = "0.1.0"
+version = "0.2.0"
 description = "Zero-dependency synthetic relational data generator with Rank Gaussian Copula, multi-table FK integrity, PII radar, and mathematical privacy audit certificate. Apache-2.0."
 readme = "README.md"
 license = { text = "Apache-2.0" }

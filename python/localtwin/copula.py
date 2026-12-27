@@ -216,10 +216,10 @@ def _synthesize_single_table(
                 val = _sample_quantile(sorted_by_col[cn], u)
                 copula_values[cn].append(int(round(val)) if cp["is_int"] else round(val, 2))
 
-    # Build real forbidden sets for PII cols to guarantee 0.00% leakage
+    # Build real forbidden sets for PII, free-text & high-cardinality token cols to enforce 0 reuse
     forbidden_by_col: dict[str, set[str]] = {}
     for cp in col_profiles:
-        if cp["is_pii"]:
+        if cp.get("is_pii") or cp.get("is_sensitive_text") or cp["strategy"] in {"synthetic_pii", "redact_free_text", "synthetic_token"}:
             cn = cp["name"]
             forbidden_by_col[cn] = {
                 str(r.get(cn)).strip().lower()
@@ -276,6 +276,31 @@ def _synthesize_single_table(
                     if rng.random() < cp["null_rate"]
                     else _gen_fake_pii(cp["detected_type"], idx + 1, rng, forbidden_by_col.get(cn, set()), prefix)
                 )
+            elif strat == "redact_free_text":
+                if rng.random() < cp["null_rate"]:
+                    out_row[cn] = None
+                else:
+                    src_sample = str(rows[idx % len(rows)].get(cn) or "")
+                    wc = max(3, min(20, len(src_sample.split()) or 5))
+                    forb = forbidden_by_col.get(cn, set())
+                    cand = f"Synthetic note #{idx + 1:05d} (redacted text, {wc} tokens)"
+                    bump = 0
+                    while cand.lower() in forb and bump < 50:
+                        bump += 1
+                        cand = f"Synthetic note #{idx + 1:05d}-{bump} (redacted text, {wc} tokens)"
+                    out_row[cn] = cand
+            elif strat == "synthetic_token":
+                if rng.random() < cp["null_rate"]:
+                    out_row[cn] = None
+                else:
+                    col_tag = "".join(ch for ch in cn.upper() if ch.isalpha())[:4] or "COL"
+                    forb = forbidden_by_col.get(cn, set())
+                    cand = f"TOK-{col_tag}-{idx + 1:05d}"
+                    bump = 0
+                    while cand.lower() in forb and bump < 50:
+                        bump += 1
+                        cand = f"TOK-{col_tag}-{idx + 1:05d}-{bump}"
+                    out_row[cn] = cand
             elif strat == "synthetic_id":
                 out_row[cn] = f"{prefix}-ID-{idx + 1:05d}"
             elif strat == "hash":
